@@ -21,6 +21,7 @@ struct State {
 pub struct Monitor {
     state: Arc<Mutex<State>>,
     shutdown: Arc<Notify>,
+    changed: Arc<Notify>,
 }
 
 impl Default for Monitor {
@@ -39,6 +40,7 @@ impl Default for Monitor {
                 current: None,
             })),
             shutdown: Arc::new(Notify::new()),
+            changed: Arc::new(Notify::new()),
         }
     }
 }
@@ -56,6 +58,7 @@ impl Monitor {
         {
             conn.close(0u8.into(), b"stopped by operator");
             state.snapshot.phase = "Stopping".into();
+            self.changed.notify_one();
         }
     }
 
@@ -75,6 +78,12 @@ impl Monitor {
             })
     }
 
+    // A single pending notification covers every change until the next frame.
+    #[cfg(feature = "gui")]
+    pub async fn changed(&self) {
+        self.changed.notified().await;
+    }
+
     pub(crate) async fn wait_shutdown(&self) {
         self.shutdown.notified().await;
     }
@@ -89,6 +98,7 @@ impl Monitor {
             s.current = Some(conn);
             let event = format!("Connected {}", s.snapshot.peer);
             push(&mut s.snapshot, event);
+            self.changed.notify_one();
         }
     }
     pub(crate) fn receiving(&self, entry: &str, total: u64) {
@@ -97,11 +107,13 @@ impl Monitor {
             s.snapshot.entry = entry.into();
             s.snapshot.received = 0;
             s.snapshot.total = total;
+            self.changed.notify_one();
         }
     }
     pub(crate) fn progress(&self, received: u64) {
         if let Ok(mut s) = self.state.lock() {
             s.snapshot.received = received;
+            self.changed.notify_one();
         }
     }
     pub(crate) fn running(&self) {
@@ -109,11 +121,13 @@ impl Monitor {
             s.snapshot.phase = "Running".into();
             let entry = s.snapshot.entry.clone();
             push(&mut s.snapshot, format!("Launching {entry}"));
+            self.changed.notify_one();
         }
     }
     pub(crate) fn exit_code(&self, code: i32) {
         if let Ok(mut s) = self.state.lock() {
             push(&mut s.snapshot, format!("Exited with code {code}"));
+            self.changed.notify_one();
         }
     }
 
@@ -131,6 +145,7 @@ impl Monitor {
             s.snapshot.received = 0;
             s.snapshot.total = 0;
             s.current = None;
+            self.changed.notify_one();
         }
     }
     pub(crate) fn offline(&self) {
@@ -138,6 +153,7 @@ impl Monitor {
             s.snapshot.active = false;
             s.snapshot.phase = "Offline".into();
             s.current = None;
+            self.changed.notify_one();
         }
     }
 }
@@ -150,6 +166,36 @@ fn push(snapshot: &mut Snapshot, event: String) {
 #[cfg(all(test, feature = "gui"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn burst_updates_coalesce_and_idle_monitor_stays_quiet() {
+        use tokio::time::{Duration, timeout};
+        let monitor = Monitor::default();
+        let observer = monitor.clone();
+        monitor.receiving("probe", 1000);
+        for i in 1..=1000 {
+            monitor.progress(i);
+        }
+        timeout(Duration::from_secs(1), observer.changed())
+            .await
+            .unwrap();
+        assert_eq!(observer.snapshot().received, 1000);
+        assert!(
+            timeout(Duration::from_millis(20), observer.changed())
+                .await
+                .is_err()
+        );
+        monitor.running();
+        timeout(Duration::from_secs(1), observer.changed())
+            .await
+            .unwrap();
+        assert_eq!(observer.snapshot().phase, "Running");
+        monitor.ended(&Ok(()));
+        timeout(Duration::from_secs(1), observer.changed())
+            .await
+            .unwrap();
+        assert_eq!(observer.snapshot().phase, "Ready");
+    }
 
     #[test]
     fn records_progress_and_resets_after_exit() {

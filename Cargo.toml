@@ -20,3 +20,13 @@ iced = { version = "0.14", optional = true, default-features = false, features =
 [features]
 default = ["gui"]
 gui = ["dep:iced"]
+
+# Keep software rasterization fast on high-DPI displays even under cargo run.
+[profile.dev.package.tiny-skia]
+opt-level = 3
+[profile.dev.package.iced_tiny_skia]
+opt-level = 3
+[profile.dev.package.resvg]
+opt-level = 3
+[profile.dev.package.softbuffer]
+opt-level = 3

@@ -59,7 +59,9 @@ struct App {
 
 #[derive(Clone, Debug)]
 enum Msg {
-    Tick,
+    Refresh,
+    Finished,
+    ClearCopy(Instant),
     Stop,
     Toggle,
     Settings,
@@ -111,17 +113,14 @@ pub fn run(dir: PathBuf, peer: Option<PathBuf>, bind: SocketAddr) -> Result<()> 
         })
         .centered()
         .subscription(|_| {
-            Subscription::batch([
-                iced::time::every(Duration::from_millis(180)).map(|_| Msg::Tick),
-                iced::event::listen_with(|event, _, _| match event {
-                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                        repeat: false,
-                        ..
-                    }) => Some(Msg::Escape),
-                    _ => None,
-                }),
-            ])
+            Subscription::batch([iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    repeat: false,
+                    ..
+                }) => Some(Msg::Escape),
+                _ => None,
+            })])
         })
         .run();
     if let Some(w) = owner.lock().unwrap().take() {
@@ -131,10 +130,31 @@ pub fn run(dir: PathBuf, peer: Option<PathBuf>, bind: SocketAddr) -> Result<()> 
     result.map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+// Sleep until a real change. Limit upload bursts to 30 updates per second,
+// keeping only the newest snapshot instead of queueing one per 64 KiB chunk.
+fn receiver_updates(monitor: Monitor, finished: tokio::sync::oneshot::Receiver<()>) -> Task<Msg> {
+    let events = iced::futures::stream::unfold(
+        Some((monitor, finished, Instant::now())),
+        |state| async move {
+            let (monitor, mut finished, next) = state?;
+            tokio::select! {
+                biased;
+                _ = &mut finished => Some((Msg::Finished, None)),
+                _ = monitor.changed() => {
+                    tokio::time::sleep_until(next.into()).await;
+                    let next = Instant::now() + Duration::from_millis(33);
+                    Some((Msg::Refresh, Some((monitor, finished, next))))
+                }
+            }
+        },
+    );
+    Task::run(events, |msg| msg)
+}
+
 impl App {
-    fn start(&mut self) {
+    fn start(&mut self) -> Task<Msg> {
         if self.actual.is_some() {
-            return;
+            return Task::none();
         }
         let _guard = self.runtime.enter();
         let result = (|| -> Result<_> {
@@ -149,29 +169,38 @@ impl App {
                 self.actual = Some(addr);
                 self.snapshot = monitor.snapshot();
                 self.error.clear();
-                let task = self.runtime.spawn(serve(ep, monitor.clone()));
+                let (done, finished) = tokio::sync::oneshot::channel();
+                let server = serve(ep, monitor.clone());
+                let task = self.runtime.spawn(async move {
+                    let result = server.await;
+                    let _ = done.send(());
+                    result
+                });
+                let updates = receiver_updates(monitor.clone(), finished);
                 *self.worker.lock().unwrap() = Some(Worker { monitor, task });
+                return updates;
             }
             Err(e) => self.error = format!("{e:#}"),
         }
+        Task::none()
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
-            Msg::Tick => {
-                let mut lock = self.worker.lock().unwrap();
-                if let Some(w) = lock.as_ref() {
+            Msg::Refresh => {
+                if let Some(w) = self.worker.lock().unwrap().as_ref() {
                     self.snapshot = w.monitor.snapshot();
-                    if w.task.is_finished() {
-                        self.actual = None;
-                        self.stopping = false;
-                        lock.take();
-                    }
                 }
-                if self
-                    .copied
-                    .is_some_and(|t| t.elapsed() > Duration::from_secs(2))
-                {
+            }
+            Msg::Finished => {
+                if let Some(w) = self.worker.lock().unwrap().take() {
+                    self.snapshot = w.monitor.snapshot();
+                }
+                self.actual = None;
+                self.stopping = false;
+            }
+            Msg::ClearCopy(at) => {
+                if self.copied == Some(at) {
                     self.copied = None;
                 }
             }
@@ -183,7 +212,7 @@ impl App {
                     w.monitor.stop();
                 }
             }
-            Msg::Toggle if self.actual.is_none() => self.start(),
+            Msg::Toggle if self.actual.is_none() => return self.start(),
             Msg::Toggle => {
                 if let Some(w) = self.worker.lock().unwrap().as_ref() {
                     self.stopping = true;
@@ -201,14 +230,22 @@ impl App {
             Msg::Apply if self.actual.is_none() => {
                 self.bind = self.draft_bind.trim().to_owned();
                 self.peer = self.draft_peer.trim().to_owned();
-                self.start();
+                let task = self.start();
                 self.settings = self.actual.is_none();
+                return task;
             }
             Msg::Apply => {}
             Msg::Copy => {
                 if let Some(addr) = self.actual {
-                    self.copied = Some(Instant::now());
-                    return iced::clipboard::write(addr.to_string());
+                    let now = Instant::now();
+                    self.copied = Some(now);
+                    return Task::batch([
+                        iced::clipboard::write(addr.to_string()),
+                        Task::perform(
+                            async { tokio::time::sleep(Duration::from_secs(2)).await },
+                            move |_| Msg::ClearCopy(now),
+                        ),
+                    ]);
                 }
             }
         }
@@ -216,11 +253,10 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Msg> {
-        let logo = svg(svg::Handle::from_memory(
-            include_bytes!("../assets/mark.svg").as_slice(),
-        ))
-        .width(39)
-        .height(39);
+        static LOGO: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
+            svg::Handle::from_memory(include_bytes!("../assets/mark.svg").as_slice())
+        });
+        let logo = svg(LOGO.clone()).width(39).height(39);
         let mut header = row![
             logo,
             text("Airload").size(26).font(BOLD),
@@ -369,12 +405,13 @@ impl App {
                 .align_y(Alignment::Center),
             );
         }
-        let backdrop = svg(svg::Handle::from_memory(
-            include_bytes!("../assets/flight.svg").as_slice(),
-        ))
-        .width(Fill)
-        .height(214)
-        .content_fit(ContentFit::Fill);
+        static BACKDROP: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
+            svg::Handle::from_memory(include_bytes!("../assets/flight.svg").as_slice())
+        });
+        let backdrop = svg(BACKDROP.clone())
+            .width(Fill)
+            .height(214)
+            .content_fit(ContentFit::Fill);
         let hero = stack![backdrop, container(status).padding([12, 34]).center_y(214)];
         let addr = self
             .actual

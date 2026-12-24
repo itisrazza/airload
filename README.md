@@ -4,7 +4,7 @@ Send a native build to a trusted machine, run it and stream its output back to y
 
 ## Graphical receiver
 
-Run `cargo run --locked -- gui` to open the native receiver. Alternatively on macOS, run `scripts/macos-app.sh` and open `target/debug/Airload.app` in Finder. The script builds a local ad-hoc signed debug app.
+Run `cargo run --locked -- gui` to open the native receiver. Alternatively on macOS, run `scripts/macos-app.sh` and open `target/release/Airload.app` in Finder. The script builds a local ad-hoc signed release app.
 
 The default listener is local to this computer. In another terminal, try
 

@@ -2,10 +2,10 @@
 # Build a local, ad-hoc signed application bundle for Finder or Steam.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --locked --bin airload
-app=target/debug/Airload.app
+cargo build --locked --release --bin airload
+app=target/release/Airload.app
 mkdir -p "$app/Contents/MacOS"
-cp target/debug/airload "$app/Contents/MacOS/Airload"
+cp target/release/airload "$app/Contents/MacOS/Airload"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
