@@ -2,7 +2,24 @@
 
 Send a native build to a trusted machine, run it and stream its output back to your terminal. One Rust binary provides both the client and the foreground receiver.
 
-## Try it on one machine
+## Graphical receiver
+
+Run `cargo run --locked -- gui` to open the native receiver. Alternatively on macOS, run `scripts/macos-app.sh` and open `target/debug/Airload.app` in Finder. The script builds a local ad-hoc signed debug app.
+
+The default listener is local to this computer. In another terminal, try
+
+```sh
+cargo build --locked --example probe
+target/debug/airload run target/debug/examples/probe -- --wait
+```
+
+The window shows transfer progress, the connected address, the app name and recent activity. **Stop app** or Escape cancels the active deployment and leaves the receiver available. The client reports that the peer closed the connection. **Pause receiver** closes the listener. Close the window to quit.
+
+Under **Settings**, pause the receiver, enter an IP and port and optionally a trusted client certificate path, then choose **Apply and start**. Changes last until you quit. For repeat launches, use `airload gui --bind 192.168.1.30:4587 --peer ./workstation.der` with your own address and certificate. The same trust rules apply as for the terminal receiver below.
+
+The graphical receiver uses Iced. Build with `cargo build --locked --no-default-features` for a CLI-only binary.
+
+## Try the terminal receiver on one machine
 
 Build with a current stable Rust toolchain. In the first terminal, run
 
@@ -58,7 +75,7 @@ With `-R`, the game connects to receiver port 6007 to reach the workstation debu
 - Send a build compatible with the receiver OS and CPU, including dependencies. Airload does no translation or compilation. Use a standalone executable or an unpacked directory with regular files. Symlinks and special files are rejected. Empty directories are omitted.
 - Uploads use a fresh temporary directory, SHA-256 verification, an 8 MiB header limit, up to 100,000 files, 1 GiB per file and 4 GiB total. Ensure the temporary volume has space and permits execution. Store saves outside the staging directory.
 - One active deployment per receiver. Unix cancellation sends SIGTERM to the process group and allows the leader up to two seconds before SIGKILL. Processes that detach from the group can escape cleanup. Windows currently stops only the immediate child. A network outage can take about 15 seconds to detect.
-- Tested locally on Apple Silicon macOS. Linux, Windows and Steam Deck Gaming Mode still need validation. The CI matrix covers desktop loopback tests. Discovery, interactive pairing, UDP and UNIX forwarding, a GUI and engine integrations are pending.
+- Tested locally on Apple Silicon macOS. Linux, Windows and Steam Deck Gaming Mode still need validation. The CI matrix covers desktop loopback tests. Discovery, interactive pairing, UDP and UNIX forwarding, controller navigation and engine integrations are pending.
 
 Run the checks with
 

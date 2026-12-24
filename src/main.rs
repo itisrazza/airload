@@ -1,5 +1,8 @@
 mod bundle;
+#[cfg(feature = "gui")]
+mod gui;
 mod identity;
+mod monitor;
 mod process;
 mod tunnel;
 
@@ -32,6 +35,12 @@ struct Cli {
 enum Command {
     /// Create or show this machine's public certificate path
     Init,
+    /// Launch the graphical receiver
+    #[cfg(feature = "gui")]
+    Gui {
+        #[arg(long, default_value = "127.0.0.1:4587")]
+        bind: SocketAddr,
+    },
     /// Accept one deployment at a time until interrupted
     Serve {
         #[arg(long, default_value = "127.0.0.1:4587")]
@@ -78,7 +87,12 @@ async fn frame(tx: &mut SendStream, tag: u8, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn deploy(conn: &Connection, tx: &mut SendStream, rx: &mut RecvStream) -> Result<()> {
+async fn deploy(
+    conn: &Connection,
+    tx: &mut SendStream,
+    rx: &mut RecvStream,
+    monitor: &monitor::Monitor,
+) -> Result<()> {
     let n = rx.read_u32().await? as usize;
     ensure!(n <= MAX_HEADER, "request too large");
     let mut bytes = vec![0; n];
@@ -90,8 +104,16 @@ async fn deploy(conn: &Connection, tx: &mut SendStream, rx: &mut RecvStream) -> 
     );
     let _listeners = tunnel::start(conn.clone(), &req.tunnels, true).await?;
     frame(tx, READY, &[]).await?;
-    let root = bundle::receive(rx, &req.manifest).await?;
+    let total = req
+        .manifest
+        .files
+        .iter()
+        .try_fold(0u64, |n, f| n.checked_add(f.size))
+        .context("invalid upload size")?;
+    monitor.receiving(&req.manifest.entry, total);
+    let root = bundle::receive_with_progress(rx, &req.manifest, |n| monitor.progress(n)).await?;
     ensure!(rx.read_u8().await? == 1, "missing launch confirmation");
+    monitor.running();
     eprintln!("Launching {:?}", req.manifest.entry);
     let (events, mut output) = mpsc::channel(16);
     let (stop, cancel) = oneshot::channel();
@@ -121,6 +143,7 @@ async fn deploy(conn: &Connection, tx: &mut SendStream, rx: &mut RecvStream) -> 
         child.await?;
     }
     let code = status?;
+    monitor.exit_code(code);
     frame(tx, EXIT, &code.to_be_bytes()).await?;
     Ok(())
 }
@@ -136,7 +159,7 @@ async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn session(conn: Connection) -> Result<()> {
+async fn session(conn: Connection, monitor: &monitor::Monitor) -> Result<()> {
     let (mut tx, mut rx) = timeout(Duration::from_secs(10), conn.accept_bi()).await??;
     ensure!(rx.read_u8().await? == 1, "invalid hello");
     frame(
@@ -145,7 +168,7 @@ async fn session(conn: Connection) -> Result<()> {
         format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH).as_bytes(),
     )
     .await?;
-    let result = deploy(&conn, &mut tx, &mut rx).await;
+    let result = deploy(&conn, &mut tx, &mut rx, monitor).await;
     if let Err(e) = &result {
         let _ = frame(&mut tx, ERROR, format!("{e:#}").as_bytes()).await;
     }
@@ -166,7 +189,7 @@ async fn read_frame(rx: &mut RecvStream) -> Result<(u8, Vec<u8>)> {
     Ok((tag, data))
 }
 
-async fn serve(ep: quinn::Endpoint) -> Result<i32> {
+pub(crate) async fn serve(ep: quinn::Endpoint, monitor: monitor::Monitor) -> Result<i32> {
     eprintln!("Airload listening on {}", ep.local_addr()?);
     let interrupt = shutdown();
     tokio::pin!(interrupt);
@@ -174,12 +197,14 @@ async fn serve(ep: quinn::Endpoint) -> Result<i32> {
     let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     loop {
         tokio::select! {
-            _=&mut interrupt=>break,
+            _=&mut interrupt=>{monitor.stop();break},
+            _=monitor.wait_shutdown()=>{monitor.stop();break},
             Some(result)=sessions.join_next()=>{result?;},
             incoming=ep.accept()=>{
                 let incoming=incoming.context("receiver closed")?;
                 if sessions.len()>=16 {incoming.refuse();continue}
                 let slot=slot.clone();
+                let monitor=monitor.clone();
                 sessions.spawn(async move {
                     let conn=match incoming.await{
                         Ok(conn)=>conn,
@@ -187,7 +212,10 @@ async fn serve(ep: quinn::Endpoint) -> Result<i32> {
                     };
                     let Ok(_permit)=slot.try_acquire() else {conn.close(1u8.into(),b"busy");return};
                     eprintln!("Authenticated {}",conn.remote_address());
-                    if let Err(e)=session(conn).await {eprintln!("Session ended: {e:#}");}
+                    monitor.connected(conn.clone());
+                    let result = session(conn, &monitor).await;
+                    if let Err(e)=&result {eprintln!("Session ended: {e:#}");}
+                    monitor.ended(&result);
                 });
             }
         }
@@ -196,6 +224,7 @@ async fn serve(ep: quinn::Endpoint) -> Result<i32> {
     while let Some(result) = sessions.join_next().await {
         result?;
     }
+    monitor.offline();
     Ok(0)
 }
 
@@ -247,8 +276,7 @@ async fn client(
     }
 }
 
-async fn execute() -> Result<i32> {
-    let cli = Cli::parse();
+async fn execute(cli: Cli) -> Result<i32> {
     let dir = cli
         .identity
         .or_else(|| std::env::home_dir().map(|p| p.join(".airload")))
@@ -256,11 +284,19 @@ async fn execute() -> Result<i32> {
     identity::init(&dir)?;
     let peer = cli.peer.as_deref();
     match cli.command {
+        #[cfg(feature = "gui")]
+        Command::Gui { .. } => unreachable!(),
         Command::Init => {
             println!("{}", dir.join("cert.der").display());
             Ok(0)
         }
-        Command::Serve { bind } => serve(identity::endpoint(&dir, peer, bind, true)?).await,
+        Command::Serve { bind } => {
+            serve(
+                identity::endpoint(&dir, peer, bind, true)?,
+                monitor::Monitor::default(),
+            )
+            .await
+        }
         Command::Run {
             path,
             exec,
@@ -297,8 +333,28 @@ async fn execute() -> Result<i32> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let code = execute().await?;
+fn main() -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "gui"))]
+    if std::env::args_os().len() == 1
+        && std::env::current_exe()?.ends_with("Airload.app/Contents/MacOS/Airload")
+    {
+        return gui::run(
+            std::env::home_dir()
+                .context("missing home directory")?
+                .join(".airload"),
+            None,
+            "127.0.0.1:4587".parse()?,
+        );
+    }
+    let cli = Cli::parse();
+    #[cfg(feature = "gui")]
+    if let Command::Gui { bind } = cli.command {
+        let dir = cli
+            .identity
+            .or_else(|| std::env::home_dir().map(|p| p.join(".airload")))
+            .context("specify --identity")?;
+        return gui::run(dir, cli.peer, bind);
+    }
+    let code = tokio::runtime::Runtime::new()?.block_on(execute(cli))?;
     std::process::exit(code)
 }

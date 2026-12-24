@@ -146,12 +146,23 @@ pub async fn send<W: AsyncWrite + Unpin>(
 }
 
 /// Read, verify, and stage a bundle in a fresh temporary directory.
+#[cfg(test)]
 pub async fn receive<R: AsyncRead + Unpin>(
     reader: &mut R,
     manifest: &Manifest,
 ) -> Result<tempfile::TempDir> {
+    receive_with_progress(reader, manifest, |_| {}).await
+}
+
+/// Receive a bundle while reporting cumulative bytes verified from the stream.
+pub async fn receive_with_progress<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    manifest: &Manifest,
+    mut progress: impl FnMut(u64),
+) -> Result<tempfile::TempDir> {
     validate_manifest(manifest)?;
     let dir = tempfile::tempdir().context("create staging directory")?;
+    let mut received = 0u64;
     for record in &manifest.files {
         let rel = path_from_rel(&record.path)?;
         let dest = dir.path().join(rel);
@@ -178,6 +189,8 @@ pub async fn receive<R: AsyncRead + Unpin>(
             file.write_all(&buf[..n])?;
             hasher.update(&buf[..n]);
             left -= n as u64;
+            received += n as u64;
+            progress(received);
         }
         file.flush()?;
         if hex(&hasher.finalize()) != record.sha256 {

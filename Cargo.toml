@@ -15,3 +15,8 @@ serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+iced = { version = "0.14", optional = true, default-features = false, features = ["tiny-skia", "crisp", "tokio", "svg", "x11", "wayland", "fira-sans"] }
+
+[features]
+default = ["gui"]
+gui = ["dep:iced"]
