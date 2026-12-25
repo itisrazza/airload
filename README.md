@@ -79,12 +79,27 @@ airload run ./build --exec game -L tcp:9000:127.0.0.1:9001
 
 With `-R`, the game connects to receiver port 6007 to reach the workstation debugger. With `-L`, a workstation client connects to local port 9000 to reach receiver port 9001. Both ends use loopback IPs. Repeat flags for up to 32 tunnels. Listeners exist only for the session.
 
+## Godot editor plugin
+
+The plugin exports a debug build, sends it to a paired receiver and runs it there, with optional remote debugging. It is tested with Godot 4.7.
+
+1. Copy `addons/airload` into your project's `addons` folder and enable **Airload** under **Project → Project Settings → Plugins**.
+2. Add a Linux, Windows or macOS preset under **Project → Export**, matching the receiver's OS and CPU, and install the export templates.
+3. Pair from a terminal first with `airload pair --device 192.168.1.30:4587`. The plugin never prompts for a PIN.
+4. Open the **Airload** bottom panel. Enter the path to the `airload` executable and the receiver address, choose the preset and select **Run**. An editor started from the desktop may not see your shell's `PATH`, so prefer an absolute path.
+
+Export messages and game output appear in **Output**. **Stop** ends the game on the receiver, as does closing the editor.
+
+To use the debugger, turn on **Debug → Keep Debug Server Open** and tick **Remote debug**. The port defaults to the editor's **Network → Debug → Remote Port** setting. The game connects to loopback port 6008 on the receiver (6007 if the editor uses 6008), which Airload tunnels back to the editor. The editor can keep its default loopback **Remote Host**.
+
+The plugin calls `airload run --editor`, which refuses unpaired receivers and stops the app when it reads a byte or EOF on stdin.
+
 ## Scope and verification
 
 - Send a build compatible with the receiver OS and CPU, including dependencies. Airload does no translation or compilation. Use a standalone executable or an unpacked directory with regular files. Symlinks and special files are rejected. Empty directories are omitted.
 - Uploads use a fresh temporary directory, SHA-256 verification, an 8 MiB header limit, up to 100,000 files, 1 GiB per file and 4 GiB total. Ensure the temporary volume has space and permits execution. Store saves outside the staging directory.
 - One active deployment per receiver. Unix cancellation sends SIGTERM to the process group and allows the leader up to two seconds before SIGKILL. Processes that detach from the group can escape cleanup. Windows currently stops only the immediate child. A network outage can take about 15 seconds to detect.
-- Tested locally on Apple Silicon macOS. Linux, Windows and Steam Deck Gaming Mode still need validation. The CI matrix covers desktop loopback tests. Discovery, UDP and UNIX forwarding, controller navigation and engine integrations are pending.
+- Tested locally on Apple Silicon macOS. Linux, Windows and Steam Deck Gaming Mode still need validation. The CI matrix covers desktop loopback tests. Discovery, UDP and UNIX forwarding, controller navigation and integrations for other engines are pending.
 
 Run the checks with
 

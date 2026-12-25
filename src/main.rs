@@ -59,6 +59,9 @@ enum Command {
     /// Upload an executable or directory and stream its output
     Run {
         path: PathBuf,
+        /// Require prior pairing and stop on a byte or EOF from the parent on stdin
+        #[arg(long)]
+        editor: bool,
         #[arg(long)]
         exec: Option<String>,
         #[arg(long, default_value = "127.0.0.1:4587")]
@@ -297,6 +300,17 @@ async fn client(
     }
 }
 
+// A blocking Tokio stdin read would delay runtime shutdown on normal game exit.
+async fn parent_stop() {
+    let (stop, stopped) = oneshot::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let _ = std::io::stdin().read_exact(&mut [0]);
+        let _ = stop.send(());
+    });
+    let _ = stopped.await;
+}
+
 async fn execute(cli: Cli) -> Result<i32> {
     let dir = cli
         .identity
@@ -332,6 +346,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             .await
         }
         Command::Run {
+            editor,
             path,
             exec,
             device,
@@ -354,7 +369,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             } else {
                 "[::]:0"
             };
-            let trusted = pairing::trusted_receiver(&dir, device).await?;
+            let trusted = pairing::trusted_receiver(&dir, device, !editor).await?;
             let mut ep = quinn::Endpoint::client(bind.parse()?)?;
             identity::configure(&mut ep, &dir, &trusted, false)?;
             let conn = identity::connect(&ep, device)
@@ -364,6 +379,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             let result = tokio::select! {
                 r=client(conn.clone(),path,manifest,args,tunnels)=>r,
                 _=shutdown()=>Ok(130),
+                _=parent_stop(), if editor=>Ok(130),
             };
             conn.close(0u8.into(), b"done");
             ep.wait_idle().await;

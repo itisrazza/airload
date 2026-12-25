@@ -288,11 +288,19 @@ pub fn unban(dir: &Path, ip: IpAddr) -> Result<()> {
     Ok(())
 }
 
-pub async fn trusted_receiver(dir: &Path, addr: SocketAddr) -> Result<Vec<u8>> {
+pub async fn trusted_receiver(
+    dir: &Path,
+    addr: SocketAddr,
+    allow_pairing: bool,
+) -> Result<Vec<u8>> {
     let path = device_path(dir, addr);
     if path.try_exists()? {
         return Ok(fs::read(path)?);
     }
+    ensure!(
+        allow_pairing,
+        "unpaired receiver. Run airload pair --device {addr} in a terminal first"
+    );
     pair_new(dir, addr).await
 }
 

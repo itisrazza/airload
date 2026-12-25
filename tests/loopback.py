@@ -69,6 +69,9 @@ def test(root, build):
         def command(identity="client", path=probe):
             return [cli, "--identity", identity, "run", "--device", addr, path]
 
+        # Editor sessions must never consume the pairing attempt or wait for a PIN.
+        denied = run(command() + ["--editor"], input=pin + "\n")
+        assert denied.returncode != 0 and "airload pair" in denied.stderr, denied
         paired = run(command(), input=pin + "\n")
         assert paired.returncode == 0, paired
         assert list((root / "server").glob("trusted-client.der")), list((root / "server").iterdir())
@@ -141,6 +144,18 @@ def test(root, build):
                 else:
                     raise AssertionError("child survived disconnect")
                 assert run(command()).returncode == 0
+
+        for signal in (b"\x01", b""):
+            with sp.Popen(command() + ["--editor", "--", "--wait"], cwd=root,
+                          stdin=sp.PIPE, stdout=sp.PIPE) as editor:
+                try:
+                    assert b"Hello" in editor.stdout.readline()
+                    editor.stdin.write(signal)
+                    editor.stdin.close()
+                    assert editor.wait(timeout=5) == 130
+                finally:
+                    if editor.poll() is None:
+                        editor.kill()
 
         # Server-side trust persists across a restart; the client no longer needs a PIN.
         stop_server(server)
