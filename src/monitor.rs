@@ -10,7 +10,6 @@ pub struct Snapshot {
     pub phase: String,
     pub pin: Option<String>,
     pub sender: Option<IpAddr>,
-    pub approved: bool,
     pub trust: String,
     pub peer: String,
     pub entry: String,
@@ -41,7 +40,6 @@ impl Default for Monitor {
                     phase: "Ready".into(),
                     pin: None,
                     sender: None,
-                    approved: false,
                     trust: "Unpaired".into(),
                     peer: String::new(),
                     entry: String::new(),
@@ -64,7 +62,6 @@ impl Monitor {
         if let Ok(mut s) = self.state.lock() {
             s.snapshot.sender = Some(ip);
             s.snapshot.pin = Some(pin);
-            s.snapshot.approved = false;
             s.snapshot.trust = "Unpaired".into();
             s.snapshot.phase = "Pairing".into();
             s.action = Some(tx);
@@ -76,7 +73,6 @@ impl Monitor {
         if let Ok(mut s) = self.state.lock() {
             s.snapshot.sender = None;
             s.snapshot.pin = None;
-            s.snapshot.approved = false;
             s.snapshot.trust = "Unpaired".into();
             s.snapshot.phase = "Ready".into();
             s.action = None;
@@ -85,14 +81,13 @@ impl Monitor {
     }
     #[cfg(feature = "gui")]
     pub fn decide(&self, shown: &Snapshot, trust: bool) {
-        if let Ok(mut s) = self.state.lock()
+        if let Ok(s) = self.state.lock()
             && s.snapshot.pin == shown.pin
             && s.snapshot.sender == shown.sender
             && let Some(tx) = &s.action
             && *tx.borrow() != Some(false)
         {
             tx.send_replace(Some(trust));
-            s.snapshot.approved = trust;
             self.changed.notify_one();
         }
     }
@@ -108,7 +103,6 @@ impl Monitor {
         if let Ok(mut s) = self.state.lock() {
             s.snapshot.pin = pin;
             s.snapshot.sender = None;
-            s.snapshot.approved = false;
             s.snapshot.trust = status.into();
             s.snapshot.phase = if status == "Paired" || status == "Unpaired" {
                 "Ready"
@@ -146,7 +140,6 @@ impl Monitor {
                 phase: "Offline".into(),
                 pin: None,
                 sender: None,
-                approved: false,
                 trust: String::new(),
                 peer: String::new(),
                 entry: String::new(),

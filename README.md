@@ -15,13 +15,13 @@ target/debug/airload run target/debug/examples/probe -- --wait
 
 The window shows transfer progress, the connected address, the app name and recent activity. **Stop app** or Escape cancels the active deployment and leaves the receiver available. The client reports that the peer closed the connection. **Pause receiver** closes the listener. Close the window to quit.
 
-The receiver waits on **Ready to receive** until a sender connects. Check the sender IP, enter the eight-digit PIN on the sender and choose **Trust** on the receiver. The two actions work in either order. The PIN expires after two minutes and accepts digits with or without the hyphen. Failed requests return to the ready screen.
+The receiver waits on **Ready to receive** until a sender connects. Check the sender IP, then either enter the eight-digit PIN on the sender or choose **Trust** on the receiver. Either one completes pairing. The PIN expires after two minutes and accepts digits with or without the hyphen. Failed requests return to the ready screen.
 
-**Ban sender** blocks future pairing requests from that IP until you unban it in **Settings**. Devices sharing the IP are affected. **Information** shows the listening address, platform, pairing status, activity and font licenses. Use Left and Right to select a home screen button, Enter to activate it and Escape to go back or stop an active deployment.
+**Ban sender** blocks future pairing requests from that IP until you unban it in **Settings**. Devices sharing the IP are affected. **Information** shows the listening address, platform, pairing status, activity and font licenses. Use the arrow keys to select a button, Enter to activate it and Escape to go back or stop an active deployment. On Linux, a controller's D-pad, A and B do the same, except that Airload ignores the controller while a deployment is active.
 
 Under **Settings**, pause the receiver, enter an IP and port and choose **Apply and start**. The address setting lasts until you quit. Pairing survives restarts.
 
-The graphical receiver uses Iced. Build with `cargo build --locked --no-default-features` for a CLI-only binary.
+The graphical receiver uses Iced. Building it on Linux needs the libudev development files (`libudev-dev` on Debian and Ubuntu). Build with `cargo build --locked --no-default-features` for a CLI-only binary.
 
 ## Steam Deck
 
@@ -73,11 +73,11 @@ airload serve --bind 192.168.1.30:4587
 airload run ./build --exec game --device 192.168.1.30:4587
 ```
 
-Enter the PIN displayed by the receiver when prompted on the workstation. Only share it with the workstation you want to authorize. The terminal receiver prints the PIN to stderr, so keep that output private. Each PIN allows one connection attempt within two minutes. Restart the terminal receiver after a failure or expiry.
+Enter the PIN displayed by the receiver when prompted on the workstation, or choose **Trust** on a graphical receiver. The PIN lets both machines verify each other. **Trust** skips that check, so another device on the network could impersonate either machine. Use the PIN unless you trust the network. Only share it with the workstation you want to authorize. The terminal receiver prints the PIN to stderr, so keep that output private. Each PIN allows one connection attempt within two minutes. Restart the terminal receiver after a failure or expiry.
 
-To pair before sending a build, use `airload pair --device 192.168.1.30:4587`. The original `--peer` option has been removed. Both ends must use the new version for first-use pairing.
+To pair before sending a build, use `airload pair --device 192.168.1.30:4587`. The original `--peer` option has been removed. Both ends must use v0.3.0 or later, or both an earlier version, for first-use pairing. Existing pairings keep working.
 
-- First use opens TCP on the same port number as the UDP receiver. Airload exchanges public certificates and uses [RustCrypto SPAKE2](https://docs.rs/spake2/0.4.0/spake2/) with confirmation tags covering both certificates. The PIN and private keys stay off the wire. The GUI waits for a new request after a failed attempt. The terminal receiver exits after a failed attempt and requires only the PIN. The pairing implementation has not been independently audited.
+- First use opens TCP on the same port number as the UDP receiver. Airload exchanges public certificates and uses [RustCrypto SPAKE2](https://docs.rs/spake2/0.4.0/spake2/) with confirmation tags covering both certificates. The PIN and private keys stay off the wire. Choosing **Trust** accepts the exchanged certificates without the PIN proof. The GUI waits for a new request after a failed attempt. The terminal receiver exits after a failed attempt and requires only the PIN. The pairing implementation has not been independently audited.
 - Deployments and tunnels require mutually authenticated QUIC over UDP and an exact match to the paired certificate. A receiver trusts one client. A workstation saves a certificate per receiver IP and port. Trust is stored under `~/.airload` or `--identity DIR`. Keep this directory private and outside any uploaded build.
 - If the certificate changes, verify why before resetting trust. To revoke a client, pause the receiver and choose **Settings → Forget paired sender → Confirm forget**, or stop the receiver and run `airload forget --client` there. To remove the corresponding workstation record, run `airload forget --device 192.168.1.30:4587` on the workstation. Restart the receiver to pair again. Reset both records if pairing was interrupted after only one side saved trust, or if the address changed.
 

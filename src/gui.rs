@@ -66,7 +66,7 @@ struct App {
     stopping: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Msg {
     Refresh,
     Finished(Option<String>),
@@ -89,6 +89,8 @@ enum Msg {
     ForgetConfirm,
     Copy,
     Escape,
+    #[cfg(target_os = "linux")]
+    Gamepad(crate::gamepad::Press),
 }
 
 pub fn run(dir: PathBuf, bind: SocketAddr) -> Result<()> {
@@ -137,6 +139,8 @@ pub fn run(dir: PathBuf, bind: SocketAddr) -> Result<()> {
         .subscription(|_| {
             Subscription::batch([
                 window::close_requests().map(|_| Msg::Quit),
+                #[cfg(target_os = "linux")]
+                Subscription::run(crate::gamepad::presses).map(Msg::Gamepad),
                 iced::event::listen_with(|event, status, _| {
                     use keyboard::key::Named;
                     let iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -151,8 +155,8 @@ pub fn run(dir: PathBuf, bind: SocketAddr) -> Result<()> {
                     match key {
                         Named::Escape => Some(Msg::Escape),
                         _ if status == iced::event::Status::Captured => None,
-                        Named::ArrowLeft => Some(Msg::Step(false)),
-                        Named::ArrowRight => Some(Msg::Step(true)),
+                        Named::ArrowLeft | Named::ArrowUp => Some(Msg::Step(false)),
+                        Named::ArrowRight | Named::ArrowDown => Some(Msg::Step(true)),
                         Named::Tab => Some(Msg::Step(!modifiers.shift())),
                         Named::Enter | Named::Space => Some(Msg::Activate),
                         _ => None,
@@ -266,8 +270,27 @@ impl App {
                     self.copied = None;
                 }
             }
-            Msg::Escape if self.page != Page::Home => self.page = Page::Home,
-            Msg::Fonts => self.page = Page::Fonts,
+            // The running game reads the same controller.
+            #[cfg(target_os = "linux")]
+            Msg::Gamepad(_) if self.snapshot.active => {}
+            #[cfg(target_os = "linux")]
+            Msg::Gamepad(press) => {
+                use crate::gamepad::Press;
+                return self.update(match press {
+                    Press::Previous => Msg::Step(false),
+                    Press::Next => Msg::Step(true),
+                    Press::Select => Msg::Activate,
+                    Press::Back => Msg::Escape,
+                });
+            }
+            Msg::Escape if self.page != Page::Home => {
+                self.page = Page::Home;
+                self.focus = None;
+            }
+            Msg::Fonts => {
+                self.page = Page::Fonts;
+                self.focus = None;
+            }
             Msg::Information => {
                 self.page = Page::Information;
                 self.focus = None;
@@ -279,8 +302,8 @@ impl App {
                 self.quitting = true;
                 return self.update(Msg::Toggle);
             }
-            Msg::Step(forward) if self.page == Page::Home => {
-                let n = self.controls().len();
+            Msg::Step(forward) => {
+                let n = self.actions().len();
                 self.focus = Some(match self.focus {
                     None if forward => 0,
                     None => n - 1,
@@ -288,16 +311,12 @@ impl App {
                     Some(i) => (i + n - 1) % n,
                 });
             }
-            Msg::Activate if self.page == Page::Home => {
-                if let Some(i) = self.focus
-                    && let Some((_, _, action)) = self.controls().get(i)
-                {
-                    let action = action.clone();
+            Msg::Activate => {
+                if let Some(action) = self.focused() {
                     self.focus = None;
                     return self.update(action);
                 }
             }
-            Msg::Step(_) | Msg::Activate => {}
             Msg::Trust | Msg::Ban => {
                 if let Some(w) = self.worker.lock().unwrap().as_ref() {
                     w.monitor.decide(&self.snapshot, matches!(msg, Msg::Trust));
@@ -332,7 +351,10 @@ impl App {
                     Err(e) => self.error = format!("{e:#}"),
                 }
             }
-            Msg::Cancel => self.page = Page::Home,
+            Msg::Cancel => {
+                self.page = Page::Home;
+                self.focus = None;
+            }
             Msg::Bind(v) => self.draft_bind = v,
             Msg::Forget => self.forget_confirm = true,
             Msg::ForgetConfirm if self.actual.is_none() => {
@@ -376,20 +398,50 @@ impl App {
         responsive(move |size| self.layout(size)).into()
     }
 
+    /// Everything a keyboard or controller can reach on this page, in screen order.
+    fn actions(&self) -> Vec<Msg> {
+        let stopped = self.actual.is_none();
+        match self.page {
+            Page::Home => self.controls().into_iter().map(|(_, _, msg)| msg).collect(),
+            Page::Settings => {
+                let forget = (stopped && self.snapshot.trust == "Paired").then_some(
+                    if self.forget_confirm {
+                        Msg::ForgetConfirm
+                    } else {
+                        Msg::Forget
+                    },
+                );
+                std::iter::once(if stopped { Msg::Apply } else { Msg::Toggle })
+                    .chain(forget)
+                    .chain(self.blocked.iter().copied().map(Msg::Unban))
+                    .chain([Msg::Cancel])
+                    .collect()
+            }
+            Page::Information => (!stopped)
+                .then_some(Msg::Copy)
+                .into_iter()
+                .chain([Msg::Fonts, Msg::Cancel])
+                .collect(),
+            Page::Fonts => vec![Msg::Information],
+        }
+    }
+
+    fn focused(&self) -> Option<Msg> {
+        self.actions().into_iter().nth(self.focus?)
+    }
+
+    fn small_button<'a>(&self, label: &'a str, msg: Msg) -> Element<'a, Msg> {
+        let focus = self.focused().as_ref() == Some(&msg);
+        button(text(label).size(18))
+            .on_press(msg)
+            .padding([10, 22])
+            .style(move |_, state| button_style(state, focus, 0.66))
+            .into()
+    }
+
     fn controls(&self) -> Vec<(&'static str, Option<&'static [u8]>, Msg)> {
         if self.snapshot.pin.is_some() && self.actual.is_some() {
-            return vec![
-                ("Ban sender", None, Msg::Ban),
-                (
-                    if self.snapshot.approved {
-                        "Trusted"
-                    } else {
-                        "Trust"
-                    },
-                    None,
-                    Msg::Trust,
-                ),
-            ];
+            return vec![("Ban sender", None, Msg::Ban), ("Trust", None, Msg::Trust)];
         }
         let mut actions: Vec<(&str, Option<&[u8]>, Msg)> = vec![
             (
@@ -448,7 +500,7 @@ impl App {
             return column![
                 header,
                 scrollable(container(content).max_width(760).center_x(Fill)).height(Fill),
-                container(small_button(
+                container(self.small_button(
                     "Back",
                     if self.page == Page::Fonts {
                         Msg::Information
@@ -473,12 +525,7 @@ impl App {
             column![
                 text(grouped).font(PIN).size(128. * scale),
                 space().height(6. * scale),
-                text(if s.approved {
-                    "Waiting for the sender’s PIN"
-                } else {
-                    "Enter this PIN on the sender"
-                })
-                .size(40. * scale),
+                text("Enter this PIN on the sender, or choose Trust").size(40. * scale),
                 space().height(10. * scale),
                 text(sender).size(32. * scale)
             ]
@@ -564,7 +611,7 @@ impl App {
             }
             content = content.push(text(label).size(32. * scale));
             let focus = self.focus == Some(idx);
-            let enabled = !(self.stopping || matches!(msg, Msg::Trust) && s.approved);
+            let enabled = !self.stopping;
             nav = nav.push(
                 button(container(content).center_x(Fill).center_y(Fill))
                     .width(322. * scale)
@@ -600,13 +647,13 @@ impl App {
         ].spacing(14);
         if self.actual.is_some() {
             fields = fields
-                .push(small_button("Pause receiver", Msg::Toggle))
+                .push(self.small_button("Pause receiver", Msg::Toggle))
                 .push(
                     text("Pause before applying changes. This ends the current session.")
                         .color(MUTED),
                 );
         } else {
-            fields = fields.push(small_button("Apply and start", Msg::Apply));
+            fields = fields.push(self.small_button("Apply and start", Msg::Apply));
         }
         fields = fields
             .push(space().height(6))
@@ -618,9 +665,9 @@ impl App {
             } else if self.forget_confirm {
                 fields = fields
                     .push(text("The sender will need to pair again."))
-                    .push(small_button("Confirm forget", Msg::ForgetConfirm));
+                    .push(self.small_button("Confirm forget", Msg::ForgetConfirm));
             } else {
-                fields = fields.push(small_button("Forget paired sender", Msg::Forget));
+                fields = fields.push(self.small_button("Forget paired sender", Msg::Forget));
             }
         } else {
             fields = fields
@@ -631,7 +678,7 @@ impl App {
                 row![
                     text(format!("Banned IP: {ip}")).size(18),
                     space::horizontal(),
-                    small_button("Unban", Msg::Unban(ip))
+                    self.small_button("Unban", Msg::Unban(ip))
                 ]
                 .align_y(Alignment::Center),
             );
@@ -650,7 +697,7 @@ impl App {
         let mut line =
             row![text(address).size(24).font(BOLD), space::horizontal()].align_y(Alignment::Center);
         if self.actual.is_some() {
-            line = line.push(small_button(
+            line = line.push(self.small_button(
                 if self.copied.is_some() {
                     "Copied"
                 } else {
@@ -689,7 +736,7 @@ impl App {
                 })
                 .color(MUTED),
             )
-            .push(small_button("Font licenses", Msg::Fonts))
+            .push(self.small_button("Font licenses", Msg::Fonts))
             .width(Fill)
             .into()
     }
@@ -730,10 +777,53 @@ fn button_style(state: button::Status, focus: bool, scale: f32) -> button::Style
     }
 }
 
-fn small_button(label: &str, msg: Msg) -> Element<'_, Msg> {
-    button(text(label).size(18))
-        .on_press(msg)
-        .padding([10, 22])
-        .style(|_, state| button_style(state, false, 0.66))
-        .into()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_page_can_be_left_without_a_pointer() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = App {
+            runtime: runtime.handle().clone(),
+            worker: Shared::default(),
+            dir: PathBuf::new(),
+            bind: String::new(),
+            draft_bind: String::new(),
+            forget_confirm: false,
+            page: Page::Home,
+            blocked: vec!["127.0.0.1".parse().unwrap()],
+            focus: None,
+            quitting: false,
+            error: String::new(),
+            actual: Some("127.0.0.1:4587".parse().unwrap()),
+            snapshot: Monitor::default().snapshot(),
+            copied: None,
+            stopping: false,
+        };
+        for (page, exit, destination) in [
+            (Page::Settings, Msg::Cancel, Page::Home),
+            (Page::Information, Msg::Cancel, Page::Home),
+            (Page::Fonts, Msg::Information, Page::Information),
+        ] {
+            app.page = page;
+            app.focus = None;
+            let _ = app.update(Msg::Step(false));
+            assert_eq!(app.focused(), Some(exit));
+            let _ = app.update(Msg::Activate);
+            assert!(app.page == destination);
+            assert_eq!(app.focus, None);
+        }
+        // Stepping wraps through every action and never lands outside the page.
+        app.page = Page::Settings;
+        for expected in [
+            Msg::Toggle,
+            Msg::Unban("127.0.0.1".parse().unwrap()),
+            Msg::Cancel,
+            Msg::Toggle,
+        ] {
+            let _ = app.update(Msg::Step(true));
+            assert_eq!(app.focused(), Some(expected));
+        }
+    }
 }

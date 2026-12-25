@@ -1,6 +1,8 @@
 //! First-use enrollment only. No deployment messages are accepted over TCP.
-//! SPAKE2 authenticates the PIN. Bind the public certificates to that exchange
-//! with role-specific confirmation tags before enabling mutual TLS over QUIC.
+//! Peers swap public certificates, then either the PIN or the receiver's Trust
+//! button completes pairing. SPAKE2 authenticates the PIN and binds both
+//! certificates with role-specific confirmation tags. Trust skips that proof, so
+//! it relies on the network and the displayed sender IP.
 use crate::{identity, monitor::Monitor};
 use anyhow::{Context, Result, ensure};
 use ring::{
@@ -10,7 +12,7 @@ use ring::{
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::{
     fs,
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
@@ -24,8 +26,12 @@ use tokio::{
 const WINDOW: Duration = Duration::from_secs(120);
 const EXCHANGE: Duration = Duration::from_secs(120);
 const CLIENT_FILE: &str = "trusted-client.der";
-const MAGIC: &[u8] = b"Airload/pair/1";
+const MAGIC: &[u8] = b"Airload/pair/2";
 const MAX_CERT: usize = 4096;
+/// Slows PIN guessing now that a correct PIN needs no local approval.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+const BY_PIN: u8 = 1;
+const BY_TRUST: u8 = 2;
 const PORT_ATTEMPTS: usize = 16;
 
 fn device_path(dir: &Path, addr: SocketAddr) -> PathBuf {
@@ -92,29 +98,26 @@ impl Proof {
     }
 }
 
-async fn exchange(s: &mut TcpStream, dir: &Path, pin: &str, receiver: bool) -> Result<Proof> {
+struct Certificates {
+    client: Vec<u8>,
+    receiver: Vec<u8>,
+}
+
+async fn swap_certificates(s: &mut TcpStream, dir: &Path, receiver: bool) -> Result<Certificates> {
     let local = fs::read(dir.join("cert.der"))?;
     ensure!(
         (1..=MAX_CERT).contains(&local.len()),
         "invalid local certificate size"
     );
-    let password = Password::new(pin.as_bytes());
-    let a = Identity::new(b"Airload/pair/1/client");
-    let b = Identity::new(b"Airload/pair/1/receiver");
-    let (state, outgoing) = if receiver {
-        Spake2::<Ed25519Group>::start_b(&password, &a, &b)
-    } else {
-        Spake2::<Ed25519Group>::start_a(&password, &a, &b)
-    };
     s.write_all(MAGIC).await?;
-    s.write_all(&outgoing).await?;
     s.write_u16(local.len() as u16).await?;
     s.write_all(&local).await?;
     let mut magic = [0; MAGIC.len()];
     s.read_exact(&mut magic).await?;
-    ensure!(magic == MAGIC, "unexpected pairing protocol");
-    let mut incoming = vec![0; outgoing.len()];
-    s.read_exact(&mut incoming).await?;
+    ensure!(
+        magic == MAGIC,
+        "incompatible pairing protocol; update Airload on both machines"
+    );
     let len = s.read_u16().await? as usize;
     ensure!(
         (1..=MAX_CERT).contains(&len),
@@ -122,20 +125,56 @@ async fn exchange(s: &mut TcpStream, dir: &Path, pin: &str, receiver: bool) -> R
     );
     let mut remote = vec![0; len];
     s.read_exact(&mut remote).await?;
-    let secret = state
-        .finish(&incoming)
-        .map_err(|_| anyhow::anyhow!("invalid pairing exchange"))?;
-    let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
     let (client, receiver) = if receiver {
         (remote, local)
     } else {
         (local, remote)
     };
-    Ok(Proof {
-        key,
-        client,
-        receiver,
-    })
+    Ok(Certificates { client, receiver })
+}
+
+/// Send this side's SPAKE2 message and derive the key from the peer's.
+///
+/// The client sends `BY_PIN` first, and the receiver repeats it in reply. The
+/// receiver answers `BY_TRUST` instead if Trust was chosen in the meantime.
+async fn exchange(
+    s: &mut TcpStream,
+    certs: Certificates,
+    pin: &str,
+    receiver: bool,
+) -> Result<Option<Proof>> {
+    let password = Password::new(pin.as_bytes());
+    let a = Identity::new(b"Airload/pair/2/client");
+    let b = Identity::new(b"Airload/pair/2/receiver");
+    let (state, outgoing) = if receiver {
+        Spake2::<Ed25519Group>::start_b(&password, &a, &b)
+    } else {
+        Spake2::<Ed25519Group>::start_a(&password, &a, &b)
+    };
+    s.write_u8(BY_PIN).await?;
+    s.write_all(&outgoing).await?;
+    if !receiver && read_choice(s).await? == BY_TRUST {
+        return Ok(None);
+    }
+    let mut incoming = vec![0; outgoing.len()];
+    s.read_exact(&mut incoming).await?;
+    let secret = state
+        .finish(&incoming)
+        .map_err(|_| anyhow::anyhow!("invalid pairing exchange"))?;
+    Ok(Some(Proof {
+        key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
+        client: certs.client,
+        receiver: certs.receiver,
+    }))
+}
+
+async fn read_choice(s: &mut TcpStream) -> Result<u8> {
+    let choice = s.read_u8().await.context("the other side ended pairing")?;
+    ensure!(
+        matches!(choice, BY_PIN | BY_TRUST),
+        "unexpected pairing message"
+    );
+    Ok(choice)
 }
 
 pub struct Receiver {
@@ -236,21 +275,33 @@ impl Receiver {
             };
             let mut decision = monitor.request(ip, pin.clone());
             let mut veto = decision.clone();
-            // A ban can interrupt either the PIN exchange or the approval wait.
+            // A ban can interrupt the exchange at any point.
             // Use a dedicated decision channel so GUI notifications cannot steal it.
             let handshake = async {
-                let proof = exchange(&mut stream, &self.dir, &pin, true).await?;
+                let certs = swap_certificates(&mut stream, &self.dir, true).await?;
+                let client = certs.client.clone();
+                let choice = tokio::select! {
+                    biased;
+                    trusted=async{decision.wait_for(|v| *v==Some(true)).await.is_ok()}=>{
+                        ensure!(trusted, "request cancelled");
+                        BY_TRUST
+                    }
+                    choice=read_choice(&mut stream)=>choice?,
+                };
+                // Only the local decision above may grant trust.
+                if choice == BY_TRUST {
+                    ensure!(
+                        *decision.borrow() == Some(true),
+                        "sender cannot trust itself"
+                    );
+                    return Ok((client, None));
+                }
+                let proof = exchange(&mut stream, certs, &pin, true)
+                    .await?
+                    .context("PIN exchange ended early")?;
                 proof.send(&mut stream, b"receiver").await?;
                 proof.verify(&mut stream, b"client").await?;
-                if !self.terminal {
-                    let mut byte = [0];
-                    tokio::select! {
-                        biased;
-                        _=stream.read(&mut byte)=>anyhow::bail!("sender disconnected"),
-                        result=decision.wait_for(|v| *v==Some(true))=>{result.context("request cancelled")?;}
-                    }
-                }
-                Ok::<_, anyhow::Error>(proof)
+                Ok::<_, anyhow::Error>((client, Some(proof)))
             };
             let result = tokio::select! {
                 biased;
@@ -265,19 +316,33 @@ impl Receiver {
                 result=timeout(WINDOW,handshake)=>result.context("pairing PIN expired").and_then(|r|r),
             };
             monitor.clear_request();
-            let proof = match result {
-                Ok(proof) => proof,
+            let (client, proof) = match result {
+                Ok(paired) => paired,
                 Err(e) if self.terminal => return Err(e),
                 Err(_) => {
                     monitor.record(format!("Pairing ended for {ip}"));
+                    tokio::time::sleep(RETRY_DELAY).await;
                     continue;
                 }
             };
-            identity::configure(&mut self.ep, &self.dir, &proof.client, true)?;
-            save(&self.dir.join(CLIENT_FILE), &proof.client)?;
-            proof.send(&mut stream, b"saved").await?;
+            identity::configure(&mut self.ep, &self.dir, &client, true)?;
+            save(&self.dir.join(CLIENT_FILE), &client)?;
+            match proof {
+                Some(proof) => proof.send(&mut stream, b"saved").await?,
+                None => {
+                    stream.write_u8(BY_TRUST).await?;
+                    stream.shutdown().await?;
+                    // Closing with an unread PIN message would reset the connection
+                    // and could discard the reply.
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        tokio::io::copy(&mut stream, &mut tokio::io::sink()),
+                    )
+                    .await;
+                }
+            }
             monitor.record(format!("Paired with {ip}"));
-            return Ok(proof.client);
+            return Ok(client);
         }
     }
 
@@ -346,6 +411,36 @@ pub async fn trusted_receiver(
 }
 
 pub async fn pair_new(dir: &Path, addr: SocketAddr) -> Result<Vec<u8>> {
+    pair_with(dir, addr, read_pin(addr)).await
+}
+
+/// Read the PIN on its own thread so that Trust on the receiver can end the wait.
+/// The PIN is echoed, as it works once and is already on the receiver's screen.
+async fn read_pin(addr: SocketAddr) -> Result<String> {
+    eprint!("Enter the 8-digit PIN shown on {addr}, or choose Trust there: ");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = tx.send(io::stdin().read_line(&mut line).map(|_| line));
+    });
+    let pin: String = rx
+        .await
+        .context("PIN entry stopped")??
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect();
+    ensure!(
+        pin.len() == 8 && pin.bytes().all(|b| b.is_ascii_digit()),
+        "first connection requires the receiver's 8-digit PIN"
+    );
+    Ok(pin)
+}
+
+async fn pair_with(
+    dir: &Path,
+    addr: SocketAddr,
+    pin: impl Future<Output = Result<String>>,
+) -> Result<Vec<u8>> {
     let path = device_path(dir, addr);
     ensure!(
         !path.try_exists()?,
@@ -354,36 +449,36 @@ pub async fn pair_new(dir: &Path, addr: SocketAddr) -> Result<Vec<u8>> {
     let mut stream = timeout(Duration::from_secs(8), TcpStream::connect(addr))
         .await
         .context("receiver connection timed out")?
-        .context("pairing unavailable; check the receiver PIN screen")?;
-    let pin = if std::io::stdin().is_terminal() {
-        rpassword::prompt_password(format!("Enter the 8-digit PIN shown on {addr}: "))?
-    } else {
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        line.trim().to_owned()
+        .context("pairing unavailable; check the receiver screen")?;
+    let certs = timeout(EXCHANGE, swap_certificates(&mut stream, dir, false))
+        .await
+        .context("pairing timed out")??;
+    let receiver = certs.receiver.clone();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from(receiver.clone()))?;
+    let pin = tokio::select! {
+        biased;
+        choice=read_choice(&mut stream)=>{
+            eprintln!();
+            ensure!(choice? == BY_TRUST, "unexpected pairing message");
+            None
+        }
+        pin=pin=>Some(pin?),
     };
-    let pin: String = pin
-        .chars()
-        .filter(|c| *c != '-' && !c.is_whitespace())
-        .collect();
-    ensure!(
-        pin.len() == 8 && pin.bytes().all(|b| b.is_ascii_digit()),
-        "first connection requires the receiver's 8-digit PIN"
-    );
-    timeout(EXCHANGE, async {
-        let proof = exchange(&mut stream, dir, &pin, false).await?;
-        proof.verify(&mut stream, b"receiver").await?;
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(rustls::pki_types::CertificateDer::from(
-            proof.receiver.clone(),
-        ))?;
-        proof.send(&mut stream, b"client").await?;
-        proof.verify(&mut stream, b"saved").await?;
-        save(&path, &proof.receiver)?;
-        Ok(proof.receiver)
-    })
-    .await
-    .context("pairing timed out")?
+    if let Some(pin) = pin {
+        timeout(EXCHANGE, async {
+            if let Some(proof) = exchange(&mut stream, certs, &pin, false).await? {
+                proof.verify(&mut stream, b"receiver").await?;
+                proof.send(&mut stream, b"client").await?;
+                proof.verify(&mut stream, b"saved").await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("pairing timed out")??;
+    }
+    save(&path, &receiver)?;
+    Ok(receiver)
 }
 
 #[cfg(test)]
@@ -426,6 +521,88 @@ mod tests {
             assert_eq!(result.is_ok(), succeeds, "{port} {kind:?} {failures}");
             assert_eq!(calls, expected_calls, "{port} {kind:?} {failures}");
         }
+    }
+
+    #[cfg(feature = "gui")]
+    #[tokio::test]
+    async fn pin_or_local_trust_pairs_alone() {
+        #[derive(Debug, Clone, Copy)]
+        enum Action {
+            CorrectPin,
+            WrongPin,
+            Trust,
+            Ban,
+        }
+        for (action, paired) in [
+            (Action::CorrectPin, true),
+            (Action::WrongPin, false),
+            (Action::Trust, true),
+            (Action::Ban, false),
+        ] {
+            let (server, client) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            identity::init(client.path()).unwrap();
+            let monitor = Monitor::default();
+            let receiver = receiver(server.path(), "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = receiver.local_addr().unwrap();
+            let observer = monitor.clone();
+            let task = tokio::spawn(async move { receiver.authorize(&observer).await });
+            let pin = async {
+                let shown = loop {
+                    let shown = monitor.snapshot();
+                    if shown.pin.is_some() {
+                        break shown;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                let correct = shown.pin.clone().unwrap();
+                match action {
+                    Action::CorrectPin => return Ok(correct),
+                    Action::WrongPin if correct == "00000000" => return Ok("00000001".into()),
+                    Action::WrongPin => return Ok("00000000".into()),
+                    Action::Trust => monitor.decide(&shown, true),
+                    Action::Ban => monitor.decide(&shown, false),
+                }
+                std::future::pending().await
+            };
+            let result = timeout(Duration::from_secs(5), pair_with(client.path(), addr, pin))
+                .await
+                .unwrap();
+            assert_eq!(result.is_ok(), paired, "{action:?}: {result:?}");
+            assert_eq!(
+                server.path().join(CLIENT_FILE).exists(),
+                paired,
+                "{action:?}"
+            );
+            assert_eq!(
+                device_path(client.path(), addr).exists(),
+                paired,
+                "{action:?}"
+            );
+            if paired {
+                let (_, trusted) = task.await.unwrap().unwrap();
+                assert_eq!(trusted, fs::read(client.path().join("cert.der")).unwrap());
+            } else {
+                task.abort();
+            }
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    #[tokio::test]
+    async fn sender_cannot_claim_local_trust() {
+        let (server, client) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        identity::init(client.path()).unwrap();
+        let receiver = receiver(server.path(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = receiver.local_addr().unwrap();
+        let task = tokio::spawn(async move { receiver.authorize(&Monitor::default()).await });
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        swap_certificates(&mut stream, client.path(), false)
+            .await
+            .unwrap();
+        stream.write_u8(BY_TRUST).await.unwrap();
+        assert!(read_choice(&mut stream).await.is_err());
+        assert!(!server.path().join(CLIENT_FILE).exists());
+        task.abort();
     }
 
     #[test]

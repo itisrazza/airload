@@ -1,4 +1,6 @@
 mod bundle;
+#[cfg(all(target_os = "linux", feature = "gui"))]
+mod gamepad;
 #[cfg(feature = "gui")]
 mod gui;
 mod identity;
