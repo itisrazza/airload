@@ -69,8 +69,8 @@ def test(root, build):
         def command(identity="client", path=probe):
             return [cli, "--identity", identity, "run", "--device", addr, path]
 
-        # Editor sessions must never consume the pairing attempt or wait for a PIN.
-        denied = run(command() + ["--editor"], input=pin + "\n")
+        # Integrations must never consume the pairing attempt or wait for a PIN.
+        denied = run(command() + ["--non-interactive"], input=pin + "\n")
         assert denied.returncode != 0 and "airload pair" in denied.stderr, denied
         paired = run(command(), input=pin + "\n")
         assert paired.returncode == 0, paired
@@ -145,14 +145,15 @@ def test(root, build):
                     raise AssertionError("child survived disconnect")
                 assert run(command()).returncode == 0
 
-        for signal in (b"\x01", b""):
+        # v0.2.0 shipped the flag as --editor, so keep that name working.
+        for flag, signal in (("--non-interactive", b"\x01"), ("--editor", b"")):
             # Windows terminates the client above without closing its connection, so
             # the receiver stays busy until the 15 second idle timeout.
             deadline = time.monotonic() + 30
             while (ready := run(command())).returncode != 0:
                 assert "busy" in ready.stderr and time.monotonic() < deadline, ready
                 time.sleep(.5)
-            with sp.Popen(command() + ["--editor", "--", "--wait"], cwd=root,
+            with sp.Popen(command() + [flag, "--", "--wait"], cwd=root,
                           stdin=sp.PIPE, stdout=sp.PIPE) as editor:
                 try:
                     assert b"Hello" in editor.stdout.readline()

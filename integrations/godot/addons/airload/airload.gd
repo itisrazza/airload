@@ -140,7 +140,7 @@ func _deploy() -> void:
 		return
 	var settings := EditorInterface.get_editor_settings()
 	var receiver: String = settings.get_project_metadata("airload", "device")
-	var args := PackedStringArray(["run", "--editor", "--device", receiver, root, "--exec", entry])
+	var args := PackedStringArray(["run", "--non-interactive", "--device", receiver, root, "--exec", entry])
 	if settings.get_project_metadata("airload", "debug"):
 		var target: int = settings.get_project_metadata("airload", "port")
 		# Separate ports also allow the receiver and editor to share a machine.

@@ -96,7 +96,7 @@ With `-R`, the game connects to receiver port 6007 to reach the workstation debu
 
 The plugin exports a debug build, sends it to a paired receiver and runs it there, with optional remote debugging. It is tested with Godot 4.7.
 
-1. Copy `addons/airload` into your project's `addons` folder and enable **Airload** under **Project → Project Settings → Plugins**.
+1. Extract `airload-godot.zip` from [GitHub Releases](https://github.com/itisrazza/airload/releases) into your project folder, or copy `integrations/godot/addons` there from this repository. Use `airload` from the same release. Enable **Airload** under **Project → Project Settings → Plugins**.
 2. Add a Linux, Windows or macOS preset under **Project → Export**, matching the receiver's OS and CPU, and install the export templates.
 3. Pair from a terminal first with `airload pair --device 192.168.1.30:4587`. The plugin never prompts for a PIN.
 4. Open the **Airload** bottom panel. Enter the path to the `airload` executable and the receiver address, choose the preset and select **Run**. An editor started from the desktop may not see your shell's `PATH`, so prefer an absolute path.
@@ -105,7 +105,9 @@ Export messages and game output appear in **Output**. **Stop** ends the game on 
 
 To use the debugger, turn on **Debug → Keep Debug Server Open** and tick **Remote debug**. The port defaults to the editor's **Network → Debug → Remote Port** setting. The game connects to loopback port 6008 on the receiver (6007 if the editor uses 6008), which Airload tunnels back to the editor. The editor can keep its default loopback **Remote Host**.
 
-The plugin calls `airload run --editor`, which refuses unpaired receivers and stops the app when it reads a byte or EOF on stdin.
+## Other integrations
+
+Each integration lives in its own folder under `integrations` and calls the `airload` executable. Use `airload run --non-interactive`, which refuses unpaired receivers instead of asking for a PIN and stops the app when it reads a byte or EOF on stdin. It was called `--editor` in v0.2.0, and that name still works.
 
 ## Scope and verification
 
@@ -144,7 +146,7 @@ To test a release build locally, run `cargo build --locked --release --bin airlo
 
 ## Releases
 
-Pushing a version tag such as `v0.1.0` runs **Airload Release**. It reuses the CI matrix, checks all four archives and publishes them with generated notes and `SHA256SUMS` on [GitHub Releases](https://github.com/itisrazza/airload/releases). A suffix such as `-beta.1` marks the release as a prerelease. These assets remain available beyond the CI artifact retention period.
+Pushing a version tag such as `v0.1.0` runs **Airload Release**. It reuses the CI matrix, checks all four archives, adds the Godot plugin as `airload-godot.zip` and publishes them with generated notes and `SHA256SUMS` on [GitHub Releases](https://github.com/itisrazza/airload/releases). A suffix such as `-beta.1` marks the release as a prerelease. These assets remain available beyond the CI artifact retention period.
 
 Before tagging, update the package version and macOS bundle metadata in the commit you plan to release. The release fails if the tag and package version differ, as Steam Deck updates rely on them matching. To test the entire build and checksum process without publishing, select **Actions → Airload Release → Run workflow**.
 

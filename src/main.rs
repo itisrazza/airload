@@ -62,8 +62,8 @@ enum Command {
     Run {
         path: PathBuf,
         /// Require prior pairing and stop on a byte or EOF from the parent on stdin
-        #[arg(long)]
-        editor: bool,
+        #[arg(long, alias = "editor")]
+        non_interactive: bool,
         #[arg(long)]
         exec: Option<String>,
         #[arg(long, default_value = "127.0.0.1:4587")]
@@ -348,7 +348,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             .await
         }
         Command::Run {
-            editor,
+            non_interactive,
             path,
             exec,
             device,
@@ -371,7 +371,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             } else {
                 "[::]:0"
             };
-            let trusted = pairing::trusted_receiver(&dir, device, !editor).await?;
+            let trusted = pairing::trusted_receiver(&dir, device, !non_interactive).await?;
             let mut ep = quinn::Endpoint::client(bind.parse()?)?;
             identity::configure(&mut ep, &dir, &trusted, false)?;
             let conn = identity::connect(&ep, device)
@@ -381,7 +381,7 @@ async fn execute(cli: Cli) -> Result<i32> {
             let result = tokio::select! {
                 r=client(conn.clone(),path,manifest,args,tunnels)=>r,
                 _=shutdown()=>Ok(130),
-                _=parent_stop(), if editor=>Ok(130),
+                _=parent_stop(), if non_interactive=>Ok(130),
             };
             conn.close(0u8.into(), b"done");
             ep.wait_idle().await;

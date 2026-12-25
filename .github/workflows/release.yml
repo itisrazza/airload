@@ -51,16 +51,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: airload-*
           merge-multiple: true
           skip-decompress: true
           path: dist
+      - name: Package the Godot plugin
+        run: git archive --format=zip --output=dist/airload-godot.zip HEAD:integrations/godot
       - name: Check packages and generate SHA-256 checksums
         working-directory: dist
         run: |
-          packages=(airload-linux-x86_64.tar.gz airload-macos-arm64.tar.gz airload-macos-x86_64.tar.gz airload-windows-x86_64.zip)
+          packages=(airload-godot.zip airload-linux-x86_64.tar.gz airload-macos-arm64.tar.gz airload-macos-x86_64.tar.gz airload-windows-x86_64.zip)
           for package in "${packages[@]}"; do
             test -s "$package"
             case "$package" in
@@ -88,5 +93,5 @@ jobs:
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes --title "Airload $TAG" \
             --prerelease="$PRERELEASE" \
-            airload-linux-x86_64.tar.gz airload-macos-arm64.tar.gz \
+            airload-godot.zip airload-linux-x86_64.tar.gz airload-macos-arm64.tar.gz \
             airload-macos-x86_64.tar.gz airload-windows-x86_64.zip SHA256SUMS
