@@ -1,4 +1,5 @@
 """Run after cargo build --bins --examples. Uses only loopback and temporary identities."""
+import argparse
 import os
 from pathlib import Path
 import shutil
@@ -8,8 +9,6 @@ import tempfile
 import time
 
 suffix = ".exe" if os.name == "nt" else ""
-cli = Path("target/debug/airload" + suffix).resolve()
-probe = Path("target/debug/examples/probe" + suffix).resolve()
 
 
 def listener():
@@ -20,7 +19,10 @@ def listener():
     return sock
 
 
-def test(root):
+def test(root, build):
+    cli = build / ("airload" + suffix)
+    probe = build / "examples" / ("probe" + suffix)
+
     for name in ("server", "client", "unknown"):
         sp.run([cli, "--identity", name, "init"], cwd=root, check=True)
     server = sp.Popen([cli, "--identity", "server", "--peer", "client/cert.der",
@@ -92,6 +94,9 @@ def test(root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release", action="store_true", help="test optimized binaries")
+    profile = "release" if parser.parse_args().release else "debug"
     with tempfile.TemporaryDirectory() as work:
-        test(Path(work))
+        test(Path(work), Path("target", profile).resolve())
     print("Loopback checks passed")

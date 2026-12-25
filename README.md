@@ -88,3 +88,18 @@ python3 tests/loopback.py
 ```
 
 The Python test uses temporary identities, a real receiver and the compiled probe. It exercises rejected peers, native execution, assets, arguments, output, exit codes, concurrent-session refusal, TCP half-close in both tunnel directions and Unix cancellation.
+
+## CI builds
+
+The Airload CI workflow runs on pushes, pull requests and manual runs. Each platform checks formatting, Clippy, CLI-only compilation and unit tests, then runs the loopback suite against the optimized executable. Each successful job uploads its package for 14 days. Download it from the workflow run’s **Artifacts** section.
+
+| Platform | Package | Contents |
+| --- | --- | --- |
+| Windows x86-64 | `airload-windows-x86_64.zip` | `airload.exe` |
+| Linux x86-64 | `airload-linux-x86_64.tar.gz` | `airload` |
+| macOS Apple Silicon | `airload-macos-arm64.tar.gz` | `Airload.app` and an `airload` symlink |
+| macOS Intel | `airload-macos-x86_64.tar.gz` | `Airload.app` and an `airload` symlink |
+
+The client, terminal receiver and graphical receiver share one executable. On macOS, keep the CLI symlink beside the ad-hoc signed app bundle. CI does not notarize builds or publish releases.
+
+To test a release build locally, run `cargo build --locked --release --bin airload --example probe` followed by `python3 tests/loopback.py --release`.

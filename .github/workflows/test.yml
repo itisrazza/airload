@@ -1,17 +1,87 @@
-name: Airload
-on: [push, pull_request]
+name: Airload CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airload-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  build:
+    name: Build and test ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x86_64
+            extension: tar.gz
+          - runner: windows-2025
+            platform: windows-x86_64
+            extension: zip
+          - runner: macos-15
+            platform: macos-arm64
+            extension: tar.gz
+          - runner: macos-15-intel
+            platform: macos-x86_64
+            extension: tar.gz
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      PACKAGE: airload-${{ matrix.platform }}.${{ matrix.extension }}
     steps:
-      - uses: actions/checkout@v4
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --locked --bins --examples
-      - run: python tests/loopback.py
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Set up stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc -vV
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Lint all targets
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check CLI-only build
+        run: cargo check --locked --no-default-features
+      - name: Run unit tests
+        run: cargo test --locked
+      - name: Build release executable and test probe
+        run: cargo build --locked --release --bin airload --example probe
+      - name: Exercise the release client and receiver
+        run: python tests/loopback.py --release
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/airload.exe -DestinationPath $env:PACKAGE
+      - name: Package Linux executable
+        if: runner.os == 'Linux'
+        run: tar -czf "$PACKAGE" -C target/release airload
+      - name: Package macOS app and command line
+        if: runner.os == 'macOS'
+        run: |
+          scripts/macos-app.sh
+          codesign --verify --strict target/release/Airload.app
+          mkdir -p target/package
+          cp -R target/release/Airload.app target/package/
+          ln -s Airload.app/Contents/MacOS/Airload target/package/airload
+          target/package/airload --version
+          tar -czf "$PACKAGE" -C target/package Airload.app airload
+      - name: Upload tested build
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.PACKAGE }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
