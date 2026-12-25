@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Airload
+Comment=Receive and run builds from a trusted workstation
+Exec="@APP_DIR@/airload-receiver"
+Icon=@APP_DIR@/airload.svg
+Terminal=false
+Categories=Development;

@@ -68,6 +68,13 @@ jobs:
               *.tar.gz) tar -tzf "$package" ;;
             esac
           done
+          # Installed launchers compare this version with the tag to find updates.
+          tar -xzf airload-linux-x86_64.tar.gz -C "$RUNNER_TEMP" ./airload
+          version=$("$RUNNER_TEMP/airload" --version)
+          if [[ "$GITHUB_REF_TYPE" == tag && "$version" != "airload ${GITHUB_REF_NAME#v}" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match $version"
+            exit 1
+          fi
           sha256sum "${packages[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
       - name: Publish GitHub Release

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Update Airload from GitHub Releases, then open the receiver. A failed update
+# is reported and the installed version opens instead.
+set -euo pipefail
+
+app_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+releases=https://github.com/itisrazza/airload/releases
+package=airload-linux-x86_64.tar.gz
+
+# Steam's runtime libraries can break the system's curl.
+fetch() {
+  env -u LD_LIBRARY_PATH -u LD_PRELOAD \
+    curl --fail --silent --show-error --location --proto '=https' --connect-timeout 3 "$@"
+}
+
+# Versions sort with ~ before the release it precedes, unlike -.
+is_newer() {
+  local candidate=${1/-/\~} current=${2/-/\~}
+  [[ $candidate != "$current" ]] &&
+    [[ $(printf '%s\n' "$candidate" "$current" | sort -V | tail -n 1) == "$candidate" ]]
+}
+
+update() (
+  set -euo pipefail
+  latest_url=$(fetch --max-time 5 --output /dev/null --write-out '%{url_effective}' "$releases/latest")
+  tag=${latest_url##*/}
+  if [[ ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Unexpected latest release: $latest_url" >&2
+    exit 1
+  fi
+  current=$("$app_dir/airload" --version)
+  is_newer "${tag#v}" "${current#airload }" || exit 0
+
+  echo "Updating Airload to $tag" >&2
+  staging=$(mktemp -d "$app_dir/update.XXXXXX")
+  trap 'rm -rf "$staging"' EXIT
+  cd "$staging"
+  fetch --max-time 10 --output SHA256SUMS "$releases/download/$tag/SHA256SUMS"
+  fetch --max-time 120 --output "$package" "$releases/download/$tag/$package"
+  grep -F "  $package" SHA256SUMS > expected
+  sha256sum --check expected >&2
+  mkdir package
+  tar -xzf "$package" -C package
+  package/install.sh --update
+)
+
+# Not `if ! update`, which would disable errexit inside it.
+set +e
+update
+status=$?
+set -e
+if [[ $status -ne 0 ]]; then
+  echo "Update failed, opening the installed version" >&2
+fi
+
+exec "$app_dir/airload" gui --bind 0.0.0.0:4587 "$@"
