@@ -10,7 +10,7 @@ use ring::{
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::{
     fs,
-    io::{IsTerminal, Write},
+    io::{self, IsTerminal, Write},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
@@ -26,6 +26,7 @@ const EXCHANGE: Duration = Duration::from_secs(120);
 const CLIENT_FILE: &str = "trusted-client.der";
 const MAGIC: &[u8] = b"Airload/pair/1";
 const MAX_CERT: usize = 4096;
+const PORT_ATTEMPTS: usize = 16;
 
 fn device_path(dir: &Path, addr: SocketAddr) -> PathBuf {
     dir.join(format!(
@@ -140,25 +141,63 @@ async fn exchange(s: &mut TcpStream, dir: &Path, pin: &str, receiver: bool) -> R
 pub struct Receiver {
     dir: PathBuf,
     ep: quinn::Endpoint,
-    known: Option<Vec<u8>>,
+    trust: Option<Trust>,
     terminal: bool,
+}
+
+enum Trust {
+    Known(Vec<u8>),
+    Pairing(std::net::TcpListener),
+}
+
+/// Bind UDP and TCP to the same port, trying others only if the OS chose it.
+///
+/// A port free for UDP can be taken for TCP, or reserved by Windows, which
+/// reports `PermissionDenied`.
+fn bind_pairing(
+    bind: SocketAddr,
+    mut bind_tcp: impl FnMut(SocketAddr) -> io::Result<std::net::TcpListener>,
+) -> Result<(quinn::Endpoint, std::net::TcpListener)> {
+    let mut attempts = 1;
+    loop {
+        let ep = quinn::Endpoint::client(bind)?;
+        let addr = ep.local_addr()?;
+        match bind_tcp(addr) {
+            Ok(listener) => return Ok((ep, listener)),
+            Err(e)
+                if bind.port() == 0
+                    && attempts < PORT_ATTEMPTS
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                attempts += 1
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot bind pairing TCP port at {addr}"));
+            }
+        }
+    }
 }
 
 pub fn receiver(dir: &Path, bind: SocketAddr) -> Result<Receiver> {
     identity::init(dir)?;
     let path = dir.join(CLIENT_FILE);
-    let mut ep = quinn::Endpoint::client(bind)?;
-    let known = if path.try_exists()? {
+    let (ep, trust) = if path.try_exists()? {
         let peer = fs::read(path)?;
+        let mut ep = quinn::Endpoint::client(bind)?;
         identity::configure(&mut ep, dir, &peer, true)?;
-        Some(peer)
+        (ep, Trust::Known(peer))
     } else {
-        None
+        let (ep, listener) = bind_pairing(bind, std::net::TcpListener::bind)?;
+        listener.set_nonblocking(true)?;
+        (ep, Trust::Pairing(listener))
     };
     Ok(Receiver {
         dir: dir.to_owned(),
         ep,
-        known,
+        trust: Some(trust),
         terminal: false,
     })
 }
@@ -172,10 +211,12 @@ impl Receiver {
         self.ep.local_addr()
     }
 
-    async fn enroll(&mut self, monitor: &Monitor) -> Result<Vec<u8>> {
-        let listener = TcpListener::bind(self.local_addr()?)
-            .await
-            .context("cannot bind pairing TCP port")?;
+    async fn enroll(
+        &mut self,
+        listener: std::net::TcpListener,
+        monitor: &Monitor,
+    ) -> Result<Vec<u8>> {
+        let listener = TcpListener::from_std(listener)?;
         let terminal_pin = if self.terminal {
             let pin = new_pin()?;
             eprintln!("Pairing PIN: {pin}");
@@ -241,14 +282,14 @@ impl Receiver {
     }
 
     pub async fn authorize(mut self, monitor: &Monitor) -> Result<(quinn::Endpoint, Vec<u8>)> {
-        let peer = if let Some(peer) = self.known.take() {
-            peer
-        } else if self.terminal {
-            timeout(WINDOW, self.enroll(monitor))
-                .await
-                .context("pairing PIN expired")??
-        } else {
-            self.enroll(monitor).await?
+        let peer = match self.trust.take().context("receiver already authorized")? {
+            Trust::Known(peer) => peer,
+            Trust::Pairing(listener) if self.terminal => {
+                timeout(WINDOW, self.enroll(listener, monitor))
+                    .await
+                    .context("pairing PIN expired")??
+            }
+            Trust::Pairing(listener) => self.enroll(listener, monitor).await?,
         };
         monitor.pairing(None, "Paired");
         if self.terminal {
@@ -356,6 +397,35 @@ mod tests {
         save(&path, b"original").unwrap();
         assert!(save(&path, b"other").is_err());
         assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn retries_only_automatic_ports_that_are_unavailable() {
+        use io::ErrorKind::{AddrInUse, AddrNotAvailable, PermissionDenied};
+        let fixed = std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .unwrap()
+            .port();
+        for (port, kind, failures, expected_calls, succeeds) in [
+            (0, AddrInUse, 0, 1, true),
+            (0, AddrInUse, 2, 3, true),
+            (0, PermissionDenied, 2, 3, true),
+            (0, AddrNotAvailable, 1, 1, false),
+            (0, AddrInUse, usize::MAX, PORT_ATTEMPTS, false),
+            (fixed, AddrInUse, 1, 1, false),
+        ] {
+            let mut calls = 0;
+            let result = bind_pairing(SocketAddr::from(([127, 0, 0, 1], port)), |_| {
+                calls += 1;
+                if calls <= failures {
+                    return Err(kind.into());
+                }
+                // Port 0 keeps the test itself free of the clash it covers.
+                std::net::TcpListener::bind("127.0.0.1:0")
+            });
+            assert_eq!(result.is_ok(), succeeds, "{port} {kind:?} {failures}");
+            assert_eq!(calls, expected_calls, "{port} {kind:?} {failures}");
+        }
     }
 
     #[test]
