@@ -2,6 +2,8 @@ name: Airload CI
 
 on:
   push:
+    branches: ['**']
+  workflow_call:
   pull_request:
   workflow_dispatch:
 
@@ -9,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: airload-${{ github.workflow }}-${{ github.ref }}
+  group: airload-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

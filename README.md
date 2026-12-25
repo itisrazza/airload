@@ -112,3 +112,11 @@ The Airload CI workflow runs on pushes, pull requests and manual runs. Each plat
 The client, terminal receiver and graphical receiver share one executable. On macOS, keep the CLI symlink beside the ad-hoc signed app bundle. CI does not notarize builds or publish releases.
 
 To test a release build locally, run `cargo build --locked --release --bin airload --example probe` followed by `python3 tests/loopback.py --release`.
+
+## Releases
+
+Pushing a version tag such as `v0.1.0` runs **Airload Release**. It reuses the CI matrix, checks all four archives and publishes them with generated notes and `SHA256SUMS` on [GitHub Releases](https://github.com/itisrazza/airload/releases). A suffix such as `-beta.1` marks the release as a prerelease. These assets remain available beyond the CI artifact retention period.
+
+Before tagging, update the package version and macOS bundle metadata in the commit you plan to release. To test the entire build and checksum process without publishing, select **Actions → Airload Release → Run workflow**.
+
+To verify a downloaded package, compare its SHA-256 digest with the matching entry in `SHA256SUMS`. Use `sha256sum` on Linux, `shasum -a 256` on macOS or `Get-FileHash -Algorithm SHA256` in PowerShell.

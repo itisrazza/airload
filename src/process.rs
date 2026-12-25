@@ -83,17 +83,13 @@ pub async fn run(
     }
 
     if let Some(status) = status {
+        #[cfg(unix)]
         let code = status.code().unwrap_or_else(|| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                128 + status.signal().unwrap_or(0)
-            }
-            #[cfg(not(unix))]
-            {
-                -1
-            }
+            use std::os::unix::process::ExitStatusExt;
+            128 + status.signal().unwrap_or(0)
         });
+        #[cfg(not(unix))]
+        let code = status.code().unwrap_or(-1);
         let _ = events.send(Event::Exit(code)).await;
     }
     Ok(())
