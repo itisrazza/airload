@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use quinn::{
     Endpoint,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
@@ -44,19 +44,11 @@ pub fn init(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn endpoint(
-    dir: &Path,
-    peer: Option<&Path>,
-    bind: SocketAddr,
-    server: bool,
-) -> Result<Endpoint> {
+pub fn configure(ep: &mut Endpoint, dir: &Path, peer: &[u8], server: bool) -> Result<()> {
     let cert = CertificateDer::from(fs::read(dir.join("cert.der"))?);
     let key = PrivatePkcs8KeyDer::from(fs::read(dir.join("key.der"))?);
     let mut roots = RootCertStore::empty();
-    roots.add(match peer {
-        Some(p) => CertificateDer::from(fs::read(p).context("reading trusted peer certificate")?),
-        None => cert.clone(),
-    })?;
+    roots.add(CertificateDer::from(peer.to_vec()))?;
     let mut transport = quinn::TransportConfig::default();
     transport
         .keep_alive_interval(Some(Duration::from_secs(3)))
@@ -79,7 +71,7 @@ pub fn endpoint(
         tls.alpn_protocols = alpn;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
         cfg.transport_config(Arc::new(transport));
-        Ok(Endpoint::server(cfg, bind)?)
+        ep.set_server_config(Some(cfg));
     } else {
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -88,11 +80,24 @@ pub fn endpoint(
         tls.alpn_protocols = alpn;
         let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
         cfg.transport_config(Arc::new(transport));
-        let mut ep = Endpoint::client(bind)?;
+
         ep.set_default_client_config(cfg);
-        Ok(ep)
     }
+    Ok(())
 }
 pub async fn connect(ep: &Endpoint, device: SocketAddr) -> Result<quinn::Connection> {
     Ok(ep.connect(device, NAME)?.await?)
+}
+
+// TLS verifies possession of the private key. Additionally require the exact
+// paired leaf, even if the peer sent a valid chain under the same trust root.
+pub fn check_pin(conn: &quinn::Connection, expected: &[u8]) -> Result<()> {
+    let chain = conn
+        .peer_identity()
+        .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok());
+    ensure!(
+        chain.as_ref().and_then(|c| c.first()).map(|c| c.as_ref()) == Some(expected),
+        "certificate differs from paired identity"
+    );
+    Ok(())
 }

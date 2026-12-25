@@ -23,32 +23,86 @@ def test(root, build):
     cli = build / ("airload" + suffix)
     probe = build / "examples" / ("probe" + suffix)
 
-    for name in ("server", "client", "unknown"):
-        sp.run([cli, "--identity", name, "init"], cwd=root, check=True)
-    server = sp.Popen([cli, "--identity", "server", "--peer", "client/cert.der",
-                       "serve", "--bind", "127.0.0.1:0"], cwd=root, stderr=sp.PIPE, text=True)
-    try:
-        ready = server.stderr.readline()
-        assert "listening on" in ready, ready
+    def run(cmd, input=None):
+        return sp.run(cmd, cwd=root, timeout=10, capture_output=True, text=True, input=input)
+
+    def start_server(bind="127.0.0.1:0", paired=False):
+        proc = sp.Popen([cli, "--identity", "server", "serve", "--bind", bind],
+                        cwd=root, stderr=sp.PIPE, text=True)
+        ready = proc.stderr.readline()
+        assert "Airload listening on" in ready, ready
         addr = ready.split()[-1]
+        pin_line = proc.stderr.readline()
+        if paired:
+            assert pin_line.strip() == "Paired", pin_line
+            return proc, addr, None
+        assert pin_line.startswith("Pairing PIN: "), pin_line
+        pin = pin_line.split(":", 1)[1].strip()
+        assert len(pin) == 8 and pin.isdigit(), pin_line
+        return proc, addr, pin
 
-        def command(path=probe, identity="client", peer="server"):
-            return [cli, "--identity", identity, "--peer", peer + "/cert.der",
-                    "run", "--device", addr, path]
+    def stop_server(proc):
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=5)
+        proc.stderr.close()
 
-        def run(cmd):
-            return sp.run(cmd, cwd=root, timeout=10, capture_output=True, text=True)
+    for name in ("server", "client", "unknown"):
+        sp.run([cli, "--identity", name, "init"], cwd=root, check=True, timeout=10)
 
-        for cmd in [command(identity="unknown"), command(peer="unknown")]:
-            denied = run(cmd)
-            assert denied.returncode != 0 and not denied.stdout, denied
+    # A failed PIN consumes the server's only pairing attempt. Restarting restores it.
+    server, addr, pin = start_server()
+    try:
+        wrong_pin = "00000000" if pin != "00000000" else "00000001"
+        denied = run([cli, "--identity", "client", "run", "--device", addr, probe], input=wrong_pin + "\n")
+        assert denied.returncode != 0, denied
+        client_dir = root / "client"
+        assert not (root / "server" / "trusted-client.der").exists()
+        assert not list(client_dir.glob("receiver-*.der")), list(client_dir.iterdir())
+        still_locked = run([cli, "--identity", "client", "run", "--device", addr, probe], input=pin + "\n")
+        assert still_locked.returncode != 0, still_locked
+    finally:
+        stop_server(server)
+
+    server, addr, pin = start_server()
+    try:
+        def command(identity="client", path=probe):
+            return [cli, "--identity", identity, "run", "--device", addr, path]
+
+        paired = run(command(), input=pin + "\n")
+        assert paired.returncode == 0, paired
+        assert list((root / "server").glob("trusted-client.der")), list((root / "server").iterdir())
+        receiver_files = list((root / "client").glob("receiver-*.der"))
+        assert len(receiver_files) == 1, receiver_files
         ok = run(command() + ["--", "literal $HOME"])
         assert ok.returncode == 0 and "literal $HOME" in ok.stdout, ok
+
+        unknown = run(command(identity="unknown"), input=pin + "\n")
+        assert unknown.returncode != 0, unknown
+        # Even knowing the public receiver certificate cannot authorize a client.
+        unknown_pin = root / "unknown" / receiver_files[0].name
+        shutil.copyfile(receiver_files[0], unknown_pin)
+        untrusted = run(command(identity="unknown"))
+        assert untrusted.returncode != 0 and not untrusted.stdout, untrusted
+
+        # A saved receiver certificate mismatch must fail TLS without replacing trust.
+        receiver = receiver_files[0]
+        saved = receiver.read_bytes()
+        other = (root / "unknown" / "cert.der").read_bytes()
+        receiver.write_bytes(other)
+        try:
+            mismatch = run(command())
+            assert mismatch.returncode != 0 and not mismatch.stdout, mismatch
+            assert receiver.read_bytes() == other
+        finally:
+            receiver.write_bytes(saved)
+        assert receiver.read_bytes() == saved
+
         bundle = root / "bundle"
         bundle.mkdir()
         shutil.copy2(probe, bundle)
         (bundle / "asset.txt").write_text("asset delivered")
-        failed = run(command(bundle) + ["--exec", probe.name, "--", "--asset", "--fail"])
+        failed = run(command(path=bundle) + ["--exec", probe.name, "--", "--asset", "--fail"])
         assert failed.returncode == 7 and "asset delivered" in failed.stdout, failed
         assert "failed intentionally" in failed.stderr, failed
 
@@ -69,10 +123,10 @@ def test(root, build):
                     with socket.create_connection(("127.0.0.1", port), timeout=5) as sender:
                         sender.sendall(b"ping")
                         sender.shutdown(socket.SHUT_WR)
-                        with echo.accept()[0] as receiver:
-                            receiver.settimeout(5)
-                            assert receiver.makefile("rb").read() == b"ping"
-                            receiver.sendall(b"pong")
+                        with echo.accept()[0] as remote:
+                            remote.settimeout(5)
+                            assert remote.makefile("rb").read() == b"ping"
+                            remote.sendall(b"pong")
                         assert sender.makefile("rb").read() == b"pong"
             finally:
                 active.terminate()
@@ -87,10 +141,36 @@ def test(root, build):
                 else:
                     raise AssertionError("child survived disconnect")
                 assert run(command()).returncode == 0
+
+        # Server-side trust persists across a restart; the client no longer needs a PIN.
+        stop_server(server)
+        server = None
+        server, addr, _ = start_server(addr, paired=True)
+        ok = run([cli, "--identity", "client", "run", "--device", addr, probe])
+        assert ok.returncode == 0, ok
+
+        # Forget each side's record, then verify that local trust was removed.
+        forgotten_client = run([cli, "--identity", "client", "forget", "--device", addr])
+        assert forgotten_client.returncode == 0, forgotten_client
+        assert not list((root / "client").glob("receiver-*.der")), list((root / "client").iterdir())
+        stop_server(server)
+        server = None
+        forgotten_server = run([cli, "--identity", "server", "forget", "--client"])
+        assert forgotten_server.returncode == 0, forgotten_server
+        assert not (root / "server" / "trusted-client.der").exists()
+
+        # Explicit pairing stores both public certificates without deploying.
+        server, addr, new_pin = start_server(addr)
+        pair_cmd = [cli, "--identity", "client", "pair", "--device", addr]
+        paired = run(pair_cmd, input=new_pin + "\n")
+        assert paired.returncode == 0 and not paired.stdout, paired
+        assert receiver.read_bytes() == (root / "server" / "cert.der").read_bytes()
+        assert (root / "server" / "trusted-client.der").read_bytes() == (root / "client" / "cert.der").read_bytes()
+        assert run(pair_cmd, input=new_pin + "\n").returncode != 0
+        assert run(command()).returncode == 0
     finally:
-        server.terminate()
-        server.wait(timeout=5)
-        print(server.stderr.read())
+        if server is not None:
+            stop_server(server)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,9 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 iced = { version = "0.14", optional = true, default-features = false, features = ["tiny-skia", "crisp", "tokio", "svg", "x11", "wayland", "fira-sans"] }
+spake2 = "0.4"
+ring = "0.17"
+rpassword = "7"
 
 [features]
 default = ["gui"]

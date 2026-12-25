@@ -15,7 +15,9 @@ target/debug/airload run target/debug/examples/probe -- --wait
 
 The window shows transfer progress, the connected address, the app name and recent activity. **Stop app** or Escape cancels the active deployment and leaves the receiver available. The client reports that the peer closed the connection. **Pause receiver** closes the listener. Close the window to quit.
 
-Under **Settings**, pause the receiver, enter an IP and port and optionally a trusted client certificate path, then choose **Apply and start**. Changes last until you quit. For repeat launches, use `airload gui --bind 192.168.1.30:4587 --peer ./workstation.der` with your own address and certificate. The same trust rules apply as for the terminal receiver below.
+On first use, type the eight-digit PIN shown in the receiver into the client terminal. This includes localhost. The PIN is hidden as you type. After a failed attempt or two minutes, choose **Start receiver** for a fresh PIN.
+
+Under **Settings**, pause the receiver, enter an IP and port and choose **Apply and start**. The address setting lasts until you quit. Pairing survives restarts.
 
 The graphical receiver uses Iced. Build with `cargo build --locked --no-default-features` for a CLI-only binary.
 
@@ -44,20 +46,25 @@ For a directory, give the entry point relative to the bundle root. The child sta
 target/debug/airload run ./build --exec bin/game -- --debug
 ```
 
-## Connect two machines
+## Pair two machines
 
-Build Airload for each machine. Run `airload init` on both. It prints the public certificate path under `~/.airload`. Use `--identity DIR` for a separate identity.
-
-Exchange **only cert.der** over a trusted channel and verify each file came from the intended peer. Never send key.der or include the identity directory in a build. Start the receiver with the client's public certificate and an explicit LAN interface, then run the client with the receiver's public certificate. Replace the example IP with the receiver's address.
+Start Airload on the target. Use its own LAN address instead of this example. The default address is loopback only.
 
 ```sh
-# Receiver
-airload serve --bind 192.168.1.30:4587 --peer ./workstation.der
+# Receiver (or use airload gui with the same --bind)
+airload serve --bind 192.168.1.30:4587
+
 # Workstation
-airload run ./build --exec game --device 192.168.1.30:4587 --peer ./receiver.der
+airload run ./build --exec game --device 192.168.1.30:4587
 ```
 
-Airload uses QUIC over UDP with mutual TLS. Each side trusts one certificate file. Omitting `--peer` trusts the local identity, which is convenient for same-user testing. Restart the receiver with a different peer file to replace trust. The default listener is 127.0.0.1:4587. No service is installed.
+Enter the PIN displayed by the receiver when prompted on the workstation. Only share it with the workstation you want to authorize. The terminal receiver prints the PIN to stderr, so keep that output private. Each PIN allows one connection attempt within two minutes. Restart the terminal receiver after a failure or expiry.
+
+To pair before sending a build, use `airload pair --device 192.168.1.30:4587`. The original `--peer` option has been removed. Both ends must use the new version for first-use pairing.
+
+- First use opens TCP on the same port number as the UDP receiver. Airload exchanges public certificates and uses [RustCrypto SPAKE2](https://docs.rs/spake2/0.4.0/spake2/) with confirmation tags covering both certificates. The PIN and private keys stay off the wire. The pairing listener closes after one attempt. The pairing implementation has not been independently audited.
+- Deployments and tunnels require mutually authenticated QUIC over UDP and an exact match to the paired certificate. A receiver trusts one client. A workstation saves a certificate per receiver IP and port. Trust is stored under `~/.airload` or `--identity DIR`. Keep this directory private and outside any uploaded build.
+- If the certificate changes, verify why before resetting trust. To revoke a client, pause the receiver and choose **Settings → Forget paired client → Confirm forget**, or stop the receiver and run `airload forget --client` there. To remove the corresponding workstation record, run `airload forget --device 192.168.1.30:4587` on the workstation. Restart the receiver to pair again. Reset both records if pairing was interrupted after only one side saved trust, or if the address changed.
 
 **Only trust people and builds you would let run programs as your user.** The child inherits the receiver's environment and user permissions. It has no sandbox. Keep the receiver on a trusted network and close it after testing.
 
@@ -75,7 +82,7 @@ With `-R`, the game connects to receiver port 6007 to reach the workstation debu
 - Send a build compatible with the receiver OS and CPU, including dependencies. Airload does no translation or compilation. Use a standalone executable or an unpacked directory with regular files. Symlinks and special files are rejected. Empty directories are omitted.
 - Uploads use a fresh temporary directory, SHA-256 verification, an 8 MiB header limit, up to 100,000 files, 1 GiB per file and 4 GiB total. Ensure the temporary volume has space and permits execution. Store saves outside the staging directory.
 - One active deployment per receiver. Unix cancellation sends SIGTERM to the process group and allows the leader up to two seconds before SIGKILL. Processes that detach from the group can escape cleanup. Windows currently stops only the immediate child. A network outage can take about 15 seconds to detect.
-- Tested locally on Apple Silicon macOS. Linux, Windows and Steam Deck Gaming Mode still need validation. The CI matrix covers desktop loopback tests. Discovery, interactive pairing, UDP and UNIX forwarding, controller navigation and engine integrations are pending.
+- Tested locally on Apple Silicon macOS. Linux, Windows and Steam Deck Gaming Mode still need validation. The CI matrix covers desktop loopback tests. Discovery, UDP and UNIX forwarding, controller navigation and engine integrations are pending.
 
 Run the checks with
 
@@ -87,7 +94,7 @@ cargo build --locked --bins --examples
 python3 tests/loopback.py
 ```
 
-The Python test uses temporary identities, a real receiver and the compiled probe. It exercises rejected peers, native execution, assets, arguments, output, exit codes, concurrent-session refusal, TCP half-close in both tunnel directions and Unix cancellation.
+The Python test uses temporary identities, a real receiver and the compiled probe. It exercises PIN pairing, rejection, persistence, certificate mismatches, revocation, native execution, assets, arguments, output, exit codes, concurrent-session refusal, TCP half-close in both tunnel directions and Unix cancellation.
 
 ## CI builds
 

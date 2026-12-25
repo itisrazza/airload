@@ -3,6 +3,7 @@ mod bundle;
 mod gui;
 mod identity;
 mod monitor;
+mod pairing;
 mod process;
 mod tunnel;
 
@@ -24,9 +25,6 @@ struct Cli {
     /// Private identity directory (defaults to ~/.airload)
     #[arg(long, global = true)]
     identity: Option<PathBuf>,
-    /// Public cert.der of the trusted peer (defaults to this identity)
-    #[arg(long, global = true)]
-    peer: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -35,6 +33,18 @@ struct Cli {
 enum Command {
     /// Create or show this machine's public certificate path
     Init,
+    /// Pair with a receiver without sending a build
+    Pair {
+        #[arg(long, default_value = "127.0.0.1:4587")]
+        device: SocketAddr,
+    },
+    /// Remove a saved receiver or revoke the trusted client while stopped
+    Forget {
+        #[arg(long, conflicts_with = "client", required_unless_present = "client")]
+        device: Option<SocketAddr>,
+        #[arg(long)]
+        client: bool,
+    },
     /// Launch the graphical receiver
     #[cfg(feature = "gui")]
     Gui {
@@ -189,10 +199,16 @@ async fn read_frame(rx: &mut RecvStream) -> Result<(u8, Vec<u8>)> {
     Ok((tag, data))
 }
 
-pub(crate) async fn serve(ep: quinn::Endpoint, monitor: monitor::Monitor) -> Result<i32> {
-    eprintln!("Airload listening on {}", ep.local_addr()?);
+pub(crate) async fn serve(receiver: pairing::Receiver, monitor: monitor::Monitor) -> Result<i32> {
+    eprintln!("Airload listening on {}", receiver.local_addr()?);
     let interrupt = shutdown();
     tokio::pin!(interrupt);
+    let (ep, trusted) = tokio::select! {
+        _=&mut interrupt=>return Ok(0),
+        _=monitor.wait_shutdown()=>return Ok(0),
+        result=receiver.authorize(&monitor)=>result?,
+    };
+    let trusted = std::sync::Arc::new(trusted);
     let mut sessions = tokio::task::JoinSet::new();
     let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     loop {
@@ -204,12 +220,17 @@ pub(crate) async fn serve(ep: quinn::Endpoint, monitor: monitor::Monitor) -> Res
                 let incoming=incoming.context("receiver closed")?;
                 if sessions.len()>=16 {incoming.refuse();continue}
                 let slot=slot.clone();
+                let trusted=trusted.clone();
                 let monitor=monitor.clone();
                 sessions.spawn(async move {
                     let conn=match incoming.await{
                         Ok(conn)=>conn,
                         Err(e)=>{eprintln!("Handshake failed: {e}");return}
                     };
+                    if identity::check_pin(&conn,&trusted).is_err() {
+                        conn.close(1u8.into(),b"untrusted client");
+                        return;
+                    }
                     let Ok(_permit)=slot.try_acquire() else {conn.close(1u8.into(),b"busy");return};
                     eprintln!("Authenticated {}",conn.remote_address());
                     monitor.connected(conn.clone());
@@ -282,7 +303,7 @@ async fn execute(cli: Cli) -> Result<i32> {
         .or_else(|| std::env::home_dir().map(|p| p.join(".airload")))
         .context("specify --identity")?;
     identity::init(&dir)?;
-    let peer = cli.peer.as_deref();
+
     match cli.command {
         #[cfg(feature = "gui")]
         Command::Gui { .. } => unreachable!(),
@@ -290,9 +311,22 @@ async fn execute(cli: Cli) -> Result<i32> {
             println!("{}", dir.join("cert.der").display());
             Ok(0)
         }
+        Command::Pair { device } => {
+            pairing::pair_new(&dir, device).await?;
+            eprintln!("Paired with {device}");
+            Ok(0)
+        }
+        Command::Forget { device, .. } => {
+            if let Some(addr) = device {
+                pairing::forget_receiver(&dir, addr)?;
+            } else {
+                pairing::forget_client(&dir)?;
+            }
+            Ok(0)
+        }
         Command::Serve { bind } => {
             serve(
-                identity::endpoint(&dir, peer, bind, true)?,
+                pairing::receiver(&dir, bind)?.terminal(),
                 monitor::Monitor::default(),
             )
             .await
@@ -320,8 +354,13 @@ async fn execute(cli: Cli) -> Result<i32> {
             } else {
                 "[::]:0"
             };
-            let ep = identity::endpoint(&dir, peer, bind.parse()?, false)?;
-            let conn = identity::connect(&ep, device).await?;
+            let trusted = pairing::trusted_receiver(&dir, device).await?;
+            let mut ep = quinn::Endpoint::client(bind.parse()?)?;
+            identity::configure(&mut ep, &dir, &trusted, false)?;
+            let conn = identity::connect(&ep, device)
+                .await
+                .context("cannot authenticate paired receiver; check its address and identity")?;
+            identity::check_pin(&conn, &trusted)?;
             let result = tokio::select! {
                 r=client(conn.clone(),path,manifest,args,tunnels)=>r,
                 _=shutdown()=>Ok(130),
@@ -342,7 +381,6 @@ fn main() -> Result<()> {
             std::env::home_dir()
                 .context("missing home directory")?
                 .join(".airload"),
-            None,
             "127.0.0.1:4587".parse()?,
         );
     }
@@ -353,7 +391,7 @@ fn main() -> Result<()> {
             .identity
             .or_else(|| std::env::home_dir().map(|p| p.join(".airload")))
             .context("specify --identity")?;
-        return gui::run(dir, cli.peer, bind);
+        return gui::run(dir, bind);
     }
     let code = tokio::runtime::Runtime::new()?.block_on(execute(cli))?;
     std::process::exit(code)

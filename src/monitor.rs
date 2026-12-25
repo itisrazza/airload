@@ -1,10 +1,12 @@
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Snapshot {
     pub active: bool,
     pub phase: String,
+    pub pin: Option<String>,
+    pub trust: String,
     pub peer: String,
     pub entry: String,
     pub received: u64,
@@ -30,7 +32,9 @@ impl Default for Monitor {
             state: Arc::new(Mutex::new(State {
                 snapshot: Snapshot {
                     active: false,
-                    phase: "Ready".into(),
+                    phase: "Pairing".into(),
+                    pin: None,
+                    trust: "Waiting for first-use pairing".into(),
                     peer: String::new(),
                     entry: String::new(),
                     received: 0,
@@ -46,6 +50,20 @@ impl Default for Monitor {
 }
 
 impl Monitor {
+    pub(crate) fn pairing(&self, pin: Option<String>, status: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            s.snapshot.pin = pin;
+            s.snapshot.trust = status.into();
+            s.snapshot.phase = if status == "Paired" {
+                "Ready"
+            } else {
+                "Pairing"
+            }
+            .into();
+            self.changed.notify_one();
+        }
+    }
+
     #[cfg(feature = "gui")]
     pub fn shutdown(&self) {
         self.stop();
@@ -70,6 +88,8 @@ impl Monitor {
             .unwrap_or_else(|_| Snapshot {
                 active: false,
                 phase: "Offline".into(),
+                pin: None,
+                trust: String::new(),
                 peer: String::new(),
                 entry: String::new(),
                 received: 0,
@@ -152,6 +172,7 @@ impl Monitor {
         if let Ok(mut s) = self.state.lock() {
             s.snapshot.active = false;
             s.snapshot.phase = "Offline".into();
+            s.snapshot.pin = None;
             s.current = None;
             self.changed.notify_one();
         }
@@ -171,6 +192,7 @@ mod tests {
     async fn burst_updates_coalesce_and_idle_monitor_stays_quiet() {
         use tokio::time::{Duration, timeout};
         let monitor = Monitor::default();
+        monitor.pairing(None, "Paired");
         let observer = monitor.clone();
         monitor.receiving("probe", 1000);
         for i in 1..=1000 {
@@ -200,6 +222,7 @@ mod tests {
     #[test]
     fn records_progress_and_resets_after_exit() {
         let monitor = Monitor::default();
+        monitor.pairing(None, "Paired");
         monitor.receiving("bin/game", 100);
         monitor.progress(42);
         let upload = monitor.snapshot();
@@ -219,6 +242,7 @@ mod tests {
     #[tokio::test]
     async fn idle_stop_is_harmless_and_shutdown_is_remembered() {
         let monitor = Monitor::default();
+        monitor.pairing(None, "Paired");
         monitor.stop();
         assert_eq!(monitor.snapshot().phase, "Ready");
         monitor.shutdown();

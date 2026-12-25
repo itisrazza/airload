@@ -1,9 +1,8 @@
 //! The window owns the lifetime of the receiver. Networking runs on a separate
 //! runtime so closing the window can still wait for child-process cleanup.
 use crate::{
-    identity,
     monitor::{Monitor, Snapshot},
-    serve,
+    pairing, serve,
 };
 use anyhow::Result;
 use iced::{
@@ -46,9 +45,8 @@ struct App {
     worker: Shared,
     dir: PathBuf,
     bind: String,
-    peer: String,
     draft_bind: String,
-    draft_peer: String,
+    forget_confirm: bool,
     settings: bool,
     error: String,
     actual: Option<SocketAddr>,
@@ -60,7 +58,7 @@ struct App {
 #[derive(Clone, Debug)]
 enum Msg {
     Refresh,
-    Finished,
+    Finished(Option<String>),
     ClearCopy(Instant),
     Stop,
     Toggle,
@@ -68,12 +66,13 @@ enum Msg {
     Cancel,
     Apply,
     Bind(String),
-    Peer(String),
+    Forget,
+    ForgetConfirm,
     Copy,
     Escape,
 }
 
-pub fn run(dir: PathBuf, peer: Option<PathBuf>, bind: SocketAddr) -> Result<()> {
+pub fn run(dir: PathBuf, bind: SocketAddr) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let runtime = rt.handle().clone();
     let owner: Shared = Arc::default();
@@ -84,12 +83,8 @@ pub fn run(dir: PathBuf, peer: Option<PathBuf>, bind: SocketAddr) -> Result<()> 
             worker: worker.clone(),
             dir: dir.clone(),
             bind: bind.to_string(),
-            peer: peer
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
             draft_bind: String::new(),
-            draft_peer: String::new(),
+            forget_confirm: false,
             settings: false,
             error: String::new(),
             actual: None,
@@ -132,14 +127,17 @@ pub fn run(dir: PathBuf, peer: Option<PathBuf>, bind: SocketAddr) -> Result<()> 
 
 // Sleep until a real change. Limit upload bursts to 30 updates per second,
 // keeping only the newest snapshot instead of queueing one per 64 KiB chunk.
-fn receiver_updates(monitor: Monitor, finished: tokio::sync::oneshot::Receiver<()>) -> Task<Msg> {
+fn receiver_updates(
+    monitor: Monitor,
+    finished: tokio::sync::oneshot::Receiver<Option<String>>,
+) -> Task<Msg> {
     let events = iced::futures::stream::unfold(
         Some((monitor, finished, Instant::now())),
         |state| async move {
             let (monitor, mut finished, next) = state?;
             tokio::select! {
                 biased;
-                _ = &mut finished => Some((Msg::Finished, None)),
+                result = &mut finished => Some((Msg::Finished(result.unwrap_or_else(|_|Some("Receiver stopped unexpectedly".into()))), None)),
                 _ = monitor.changed() => {
                     tokio::time::sleep_until(next.into()).await;
                     let next = Instant::now() + Duration::from_millis(33);
@@ -158,22 +156,20 @@ impl App {
         }
         let _guard = self.runtime.enter();
         let result = (|| -> Result<_> {
-            identity::init(&self.dir)?;
-            let peer = (!self.peer.is_empty()).then(|| std::path::Path::new(&self.peer));
-            let ep = identity::endpoint(&self.dir, peer, self.bind.parse()?, true)?;
-            Ok((ep.local_addr()?, ep))
+            let receiver = pairing::receiver(&self.dir, self.bind.parse()?)?;
+            Ok((receiver.local_addr()?, receiver))
         })();
         match result {
-            Ok((addr, ep)) => {
+            Ok((addr, receiver)) => {
                 let monitor = Monitor::default();
                 self.actual = Some(addr);
                 self.snapshot = monitor.snapshot();
                 self.error.clear();
                 let (done, finished) = tokio::sync::oneshot::channel();
-                let server = serve(ep, monitor.clone());
+                let server = serve(receiver, monitor.clone());
                 let task = self.runtime.spawn(async move {
                     let result = server.await;
-                    let _ = done.send(());
+                    let _ = done.send(result.as_ref().err().map(|e| format!("{e:#}")));
                     result
                 });
                 let updates = receiver_updates(monitor.clone(), finished);
@@ -192,9 +188,22 @@ impl App {
                     self.snapshot = w.monitor.snapshot();
                 }
             }
-            Msg::Finished => {
+            Msg::Finished(error) => {
+                self.error = match error {
+                    Some(message) if message.contains("pairing PIN expired") => {
+                        "PIN expired. Start the receiver for a new PIN.".into()
+                    }
+                    Some(message) if message.contains("early eof") => {
+                        "Pairing interrupted. Start again for a new PIN.".into()
+                    }
+                    Some(message) => message,
+                    None => String::new(),
+                };
                 if let Some(w) = self.worker.lock().unwrap().take() {
                     self.snapshot = w.monitor.snapshot();
+                }
+                if self.snapshot.pin.take().is_some() {
+                    self.snapshot.trust = "Unpaired".into();
                 }
                 self.actual = None;
                 self.stopping = false;
@@ -221,15 +230,25 @@ impl App {
             }
             Msg::Settings => {
                 self.draft_bind = self.bind.clone();
-                self.draft_peer = self.peer.clone();
+                self.forget_confirm = false;
                 self.settings = true;
             }
             Msg::Cancel => self.settings = false,
             Msg::Bind(v) => self.draft_bind = v,
-            Msg::Peer(v) => self.draft_peer = v,
+            Msg::Forget => self.forget_confirm = true,
+            Msg::ForgetConfirm if self.actual.is_none() => {
+                match crate::pairing::forget_client(&self.dir) {
+                    Ok(()) => {
+                        self.error.clear();
+                        self.snapshot.trust = "Unpaired".into();
+                    }
+                    Err(e) => self.error = format!("{e:#}"),
+                }
+                self.forget_confirm = false;
+            }
+            Msg::ForgetConfirm => {}
             Msg::Apply if self.actual.is_none() => {
                 self.bind = self.draft_bind.trim().to_owned();
-                self.peer = self.draft_peer.trim().to_owned();
                 let task = self.start();
                 self.settings = self.actual.is_none();
                 return task;
@@ -305,10 +324,7 @@ impl App {
         let mut fields=column![text("Receiver settings").font(BOLD).size(27),
             text("Listen address").size(16),text_input("127.0.0.1:4587",&self.draft_bind).on_input(Msg::Bind).padding(12),
             text("Use loopback for testing on this computer. A LAN address allows remote connections.").size(14).color(MUTED),
-            text("Trusted client certificate").size(16),
-            text_input("Leave blank to trust this computer’s identity",&self.draft_peer).on_input(Msg::Peer).padding(12),
-            text("Only choose a public cert.der from a trusted client. It can run programs as your user.").size(14).color(MUTED),
-            text(format!("Your public certificate   {}",self.dir.join("cert.der").display())).color(ACCENT).size(14),
+            text("A client pairs on first use with a short PIN. The paired client can deploy and execute apps as your user.").size(14).color(MUTED),
         ].spacing(16);
         let control = if self.actual.is_some() {
             fields = fields.push(
@@ -320,6 +336,18 @@ impl App {
             );
             action("Pause receiver", Msg::Toggle, false)
         } else {
+            if self.snapshot.trust == "Paired" {
+                fields = fields.push(action("Forget paired client", Msg::Forget, false));
+            } else {
+                fields = fields
+                    .push(text("No paired client. Start the receiver for a new PIN.").color(MUTED));
+            }
+            if self.forget_confirm {
+                fields = fields.push(
+                    text("Forget this paired client? It will need to pair again.").color(RED),
+                );
+                fields = fields.push(action("Confirm forget", Msg::ForgetConfirm, true));
+            }
             action("Apply and start", Msg::Apply, true)
         };
         if !self.error.is_empty() {
@@ -339,7 +367,13 @@ impl App {
         let (label, title, detail, accent) = if !self.error.is_empty() {
             (
                 "OFFLINE",
-                "Couldn’t start receiver",
+                if self.error.to_ascii_lowercase().starts_with("pairing")
+                    || self.error.starts_with("PIN expired")
+                {
+                    "Pairing ended"
+                } else {
+                    "Couldn’t start receiver"
+                },
                 self.error.clone(),
                 RED,
             )
@@ -369,16 +403,26 @@ impl App {
                 _ => "CONNECTED",
             };
             (phase, name.as_str(), format!("From {}", s.peer), GREEN)
-        } else {
+        } else if s.pin.is_some() {
+            (
+                "PAIRING",
+                "Pair a client",
+                "Enter this PIN on the client within 2 minutes.".into(),
+                ACCENT,
+            )
+        } else if s.phase == "Ready" {
             (
                 "ONLINE",
                 "Ready to receive",
-                if self.actual.unwrap().ip().is_loopback() {
-                    "Send a build from this computer.".into()
-                } else {
-                    "Waiting for a trusted client on your network.".into()
-                },
+                "Your paired client can deploy and run apps.".into(),
                 GREEN,
+            )
+        } else {
+            (
+                "PAIRING",
+                "Starting receiver",
+                "Preparing the pairing session…".into(),
+                ACCENT,
             )
         };
         let dot = container(space().width(9).height(9)).style(move |_| container::Style {
@@ -394,6 +438,9 @@ impl App {
             text(short(&detail, 56)).color(color!(0xc5c6de)).size(16)
         ]
         .spacing(11);
+        if let Some(pin) = &s.pin {
+            status = status.push(text(pin).font(Font::MONOSPACE).size(48).color(ACCENT));
+        }
         if s.phase == "Receiving" && online {
             let fraction = s.received as f32 / s.total.max(1) as f32;
             status = status.push(
@@ -447,17 +494,9 @@ impl App {
             ]
             .spacing(14)
             .width(iced::Length::FillPortion(3)),
-            column![
-                caption("Trusted client"),
-                text(if self.peer.is_empty() {
-                    "This computer"
-                } else {
-                    "Custom certificate"
-                })
-                .size(16)
-            ]
-            .spacing(14)
-            .width(iced::Length::FillPortion(3))
+            column![caption("Pairing"), text(&s.trust).size(16)]
+                .spacing(14)
+                .width(iced::Length::FillPortion(3))
         ]
         .spacing(12);
         let mut events = column![].spacing(12);
