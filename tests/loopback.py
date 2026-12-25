@@ -146,6 +146,12 @@ def test(root, build):
                 assert run(command()).returncode == 0
 
         for signal in (b"\x01", b""):
+            # Windows terminates the client above without closing its connection, so
+            # the receiver stays busy until the 15 second idle timeout.
+            deadline = time.monotonic() + 30
+            while (ready := run(command())).returncode != 0:
+                assert "busy" in ready.stderr and time.monotonic() < deadline, ready
+                time.sleep(.5)
             with sp.Popen(command() + ["--editor", "--", "--wait"], cwd=root,
                           stdin=sp.PIPE, stdout=sp.PIPE) as editor:
                 try:
