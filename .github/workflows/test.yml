@@ -63,13 +63,23 @@ jobs:
       - name: Exercise the release client and receiver
         run: python tests/loopback.py --release
 
+      - name: Test the Linux installer and launcher
+        if: runner.os == 'Linux'
+        run: |
+          shellcheck packaging/linux/install.sh packaging/linux/airload-receiver
+          python tests/linux_installer.py
+
       - name: Package Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
         run: Compress-Archive -Path target/release/airload.exe -DestinationPath $env:PACKAGE
       - name: Package Linux executable
         if: runner.os == 'Linux'
-        run: tar -czf "$PACKAGE" -C target/release airload
+        run: |
+          mkdir -p target/package
+          cp target/release/airload packaging/linux/* target/package/
+          cp assets/mark.svg target/package/airload.svg
+          tar -czf "$PACKAGE" -C target/package .
       - name: Package macOS app and command line
         if: runner.os == 'macOS'
         run: |

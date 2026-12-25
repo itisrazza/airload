@@ -23,6 +23,19 @@ Under **Settings**, pause the receiver, enter an IP and port and choose **Apply 
 
 The graphical receiver uses Iced. Build with `cargo build --locked --no-default-features` for a CLI-only binary.
 
+## Steam Deck
+
+This installs the receiver for the current user, without root. It has not been tested on a Steam Deck yet.
+
+1. In Desktop Mode, with Steam running, download and extract `airload-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/itisrazza/airload/releases).
+2. Double-click `install.sh` and choose **Execute**, or run it from a terminal. On SteamOS it also adds Airload to your Steam library.
+3. Open **Airload** from Steam. It listens on every network interface on port 4587.
+4. Find the Deck's IP address in its network settings, then [pair](#pair-two-machines) from the workstation.
+
+The shortcut checks GitHub Releases each time it opens. It installs a newer stable release after verifying it against that release's `SHA256SUMS`, then starts the receiver. If the check or download fails, the installed version opens. The checksum catches a damaged download, not a compromised release. To avoid updates, run `~/.local/share/airload/airload gui` directly.
+
+To uninstall, remove the shortcut from Steam, then delete `~/.local/share/airload` and `~/.local/share/applications/airload.desktop`. Pairing is kept separately in `~/.airload`.
+
 ## Try the terminal receiver on one machine
 
 Build with a current stable Rust toolchain. In the first terminal, run
@@ -109,6 +122,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --bins --examples
 python3 tests/loopback.py
+python3 tests/linux_installer.py
 ```
 
 The Python test uses temporary identities, a real receiver and the compiled probe. It exercises PIN pairing, rejection, persistence, certificate mismatches, revocation, native execution, assets, arguments, output, exit codes, concurrent-session refusal, TCP half-close in both tunnel directions and Unix cancellation.
@@ -120,7 +134,7 @@ The Airload CI workflow runs on pushes, pull requests and manual runs. Each plat
 | Platform | Package | Contents |
 | --- | --- | --- |
 | Windows x86-64 | `airload-windows-x86_64.zip` | `airload.exe` |
-| Linux x86-64 | `airload-linux-x86_64.tar.gz` | `airload` |
+| Linux x86-64 | `airload-linux-x86_64.tar.gz` | `airload`, `install.sh` and its shortcut files |
 | macOS Apple Silicon | `airload-macos-arm64.tar.gz` | `Airload.app` and an `airload` symlink |
 | macOS Intel | `airload-macos-x86_64.tar.gz` | `Airload.app` and an `airload` symlink |
 
@@ -132,6 +146,6 @@ To test a release build locally, run `cargo build --locked --release --bin airlo
 
 Pushing a version tag such as `v0.1.0` runs **Airload Release**. It reuses the CI matrix, checks all four archives and publishes them with generated notes and `SHA256SUMS` on [GitHub Releases](https://github.com/itisrazza/airload/releases). A suffix such as `-beta.1` marks the release as a prerelease. These assets remain available beyond the CI artifact retention period.
 
-Before tagging, update the package version and macOS bundle metadata in the commit you plan to release. To test the entire build and checksum process without publishing, select **Actions → Airload Release → Run workflow**.
+Before tagging, update the package version and macOS bundle metadata in the commit you plan to release. The release fails if the tag and package version differ, as Steam Deck updates rely on them matching. To test the entire build and checksum process without publishing, select **Actions → Airload Release → Run workflow**.
 
 To verify a downloaded package, compare its SHA-256 digest with the matching entry in `SHA256SUMS`. Use `sha256sum` on Linux, `shasum -a 256` on macOS or `Get-FileHash -Algorithm SHA256` in PowerShell.
