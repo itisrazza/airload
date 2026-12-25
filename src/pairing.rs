@@ -11,7 +11,7 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::{
     fs,
     io::{IsTerminal, Write},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -22,7 +22,7 @@ use tokio::{
 };
 
 const WINDOW: Duration = Duration::from_secs(120);
-const EXCHANGE: Duration = Duration::from_secs(8);
+const EXCHANGE: Duration = Duration::from_secs(120);
 const CLIENT_FILE: &str = "trusted-client.der";
 const MAGIC: &[u8] = b"Airload/pair/1";
 const MAX_CERT: usize = 4096;
@@ -176,38 +176,79 @@ impl Receiver {
         let listener = TcpListener::bind(self.local_addr()?)
             .await
             .context("cannot bind pairing TCP port")?;
-        let pin = new_pin()?;
-        if self.terminal {
+        let terminal_pin = if self.terminal {
+            let pin = new_pin()?;
             eprintln!("Pairing PIN: {pin}");
-        }
-        monitor.pairing(Some(pin.clone()), "Awaiting PIN");
-        let (mut stream, _) = listener.accept().await?;
-        drop(listener);
-        timeout(EXCHANGE, async {
-            let proof = exchange(&mut stream, &self.dir, &pin, true).await?;
-            proof.send(&mut stream, b"receiver").await?;
-            proof.verify(&mut stream, b"client").await?;
+            Some(pin)
+        } else {
+            None
+        };
+        loop {
+            let (mut stream, addr) = listener.accept().await?;
+            let ip = addr.ip().to_canonical();
+            if banned(&self.dir)?.contains(&ip) {
+                continue;
+            }
+            let pin = match &terminal_pin {
+                Some(pin) => pin.clone(),
+                None => new_pin()?,
+            };
+            let mut decision = monitor.request(ip, pin.clone());
+            let mut veto = decision.clone();
+            // A ban can interrupt either the PIN exchange or the approval wait.
+            // Use a dedicated decision channel so GUI notifications cannot steal it.
+            let handshake = async {
+                let proof = exchange(&mut stream, &self.dir, &pin, true).await?;
+                proof.send(&mut stream, b"receiver").await?;
+                proof.verify(&mut stream, b"client").await?;
+                if !self.terminal {
+                    let mut byte = [0];
+                    tokio::select! {
+                        biased;
+                        _=stream.read(&mut byte)=>anyhow::bail!("sender disconnected"),
+                        result=decision.wait_for(|v| *v==Some(true))=>{result.context("request cancelled")?;}
+                    }
+                }
+                Ok::<_, anyhow::Error>(proof)
+            };
+            let result = tokio::select! {
+                biased;
+                _=veto.wait_for(|v| *v==Some(false))=>{
+                    monitor.clear_request();
+                    let mut file=fs::OpenOptions::new().create(true).append(true).open(self.dir.join("banned-ips"))?;
+                    writeln!(file,"{ip}")?;
+                    file.sync_all()?;
+                    monitor.record(format!("Banned sender {ip}"));
+                    continue
+                }
+                result=timeout(WINDOW,handshake)=>result.context("pairing PIN expired").and_then(|r|r),
+            };
+            monitor.clear_request();
+            let proof = match result {
+                Ok(proof) => proof,
+                Err(e) if self.terminal => return Err(e),
+                Err(_) => {
+                    monitor.record(format!("Pairing ended for {ip}"));
+                    continue;
+                }
+            };
             identity::configure(&mut self.ep, &self.dir, &proof.client, true)?;
             save(&self.dir.join(CLIENT_FILE), &proof.client)?;
             proof.send(&mut stream, b"saved").await?;
-            Ok(proof.client)
-        })
-        .await
-        .context("pairing exchange timed out")?
+            monitor.record(format!("Paired with {ip}"));
+            return Ok(proof.client);
+        }
     }
 
     pub async fn authorize(mut self, monitor: &Monitor) -> Result<(quinn::Endpoint, Vec<u8>)> {
         let peer = if let Some(peer) = self.known.take() {
             peer
-        } else {
-            let result = timeout(WINDOW, self.enroll(monitor))
+        } else if self.terminal {
+            timeout(WINDOW, self.enroll(monitor))
                 .await
-                .context("pairing PIN expired")
-                .and_then(|result| result);
-            if result.is_err() {
-                monitor.pairing(None, "Unpaired");
-            }
-            result.context("pairing failed; restart the receiver for a new PIN")?
+                .context("pairing PIN expired")??
+        } else {
+            self.enroll(monitor).await?
         };
         monitor.pairing(None, "Paired");
         if self.terminal {
@@ -215,6 +256,36 @@ impl Receiver {
         }
         Ok((self.ep, peer))
     }
+}
+
+pub fn banned(dir: &Path) -> Result<Vec<IpAddr>> {
+    let path = dir.join("banned-ips");
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    fs::read_to_string(path)?
+        .lines()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            s.trim()
+                .parse::<IpAddr>()
+                .context("invalid banned IP entry")
+        })
+        .collect()
+}
+#[cfg(feature = "gui")]
+pub fn unban(dir: &Path, ip: IpAddr) -> Result<()> {
+    let mut entries = banned(dir)?;
+    entries.retain(|entry| *entry != ip);
+    let path = dir.join("banned-ips");
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    for entry in entries {
+        writeln!(file, "{entry}")?;
+    }
+    file.as_file().sync_all()?;
+
+    file.persist(&path)?;
+    Ok(())
 }
 
 pub async fn trusted_receiver(dir: &Path, addr: SocketAddr) -> Result<Vec<u8>> {
@@ -231,6 +302,10 @@ pub async fn pair_new(dir: &Path, addr: SocketAddr) -> Result<Vec<u8>> {
         !path.try_exists()?,
         "already paired with {addr}; use run or explicitly forget this address first"
     );
+    let mut stream = timeout(Duration::from_secs(8), TcpStream::connect(addr))
+        .await
+        .context("receiver connection timed out")?
+        .context("pairing unavailable; check the receiver PIN screen")?;
     let pin = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("Enter the 8-digit PIN shown on {addr}: "))?
     } else {
@@ -238,14 +313,15 @@ pub async fn pair_new(dir: &Path, addr: SocketAddr) -> Result<Vec<u8>> {
         std::io::stdin().read_line(&mut line)?;
         line.trim().to_owned()
     };
+    let pin: String = pin
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect();
     ensure!(
         pin.len() == 8 && pin.bytes().all(|b| b.is_ascii_digit()),
         "first connection requires the receiver's 8-digit PIN"
     );
     timeout(EXCHANGE, async {
-        let mut stream = TcpStream::connect(addr)
-            .await
-            .context("pairing unavailable; check the receiver PIN screen")?;
         let proof = exchange(&mut stream, dir, &pin, false).await?;
         proof.verify(&mut stream, b"receiver").await?;
         let mut roots = rustls::RootCertStore::empty();

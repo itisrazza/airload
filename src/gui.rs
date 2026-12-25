@@ -6,35 +6,43 @@ use crate::{
 };
 use anyhow::Result;
 use iced::{
-    Alignment, Border, Color, ContentFit, Element, Fill, Font, Size, Subscription, Task, Theme,
-    color, font, keyboard,
+    Alignment, Border, Color, Element, Fill, Font, Size, Subscription, Task, Theme, color, font,
+    keyboard,
     widget::{
-        button, column, container, progress_bar, row, scrollable, space, stack, svg, text,
-        text_input,
+        button, column, container, progress_bar, responsive, row, scrollable, space, stack, svg,
+        text, text_input,
     },
     window,
 };
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, task::JoinHandle};
 
-const BG: Color = color!(0x101118);
-const PANEL: Color = color!(0x191b26);
-const LINE: Color = color!(0x2c2e40);
-const INK: Color = color!(0xf6f5ff);
-const MUTED: Color = color!(0xa4a7bf);
-const GREEN: Color = color!(0x66e1bb);
-const ACCENT: Color = color!(0xb5aaff);
-const RED: Color = color!(0xff999e);
+const BG: Color = Color::BLACK;
+const INK: Color = Color::WHITE;
+const MUTED: Color = color!(0xbababd);
+const RED: Color = color!(0xffaaa5);
+const FACE: Font = Font::with_name("AirLoad Nunito Sans 540");
 const BOLD: Font = Font {
+    weight: font::Weight::ExtraBold,
+    ..FACE
+};
+const PIN: Font = Font {
     weight: font::Weight::Bold,
-    ..Font::DEFAULT
+    ..Font::with_name("IBM Plex Mono")
 };
 
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Home,
+    Settings,
+    Information,
+    Fonts,
+}
 struct Worker {
     monitor: Monitor,
     task: JoinHandle<Result<i32>>,
@@ -47,7 +55,10 @@ struct App {
     bind: String,
     draft_bind: String,
     forget_confirm: bool,
-    settings: bool,
+    page: Page,
+    blocked: Vec<IpAddr>,
+    focus: Option<usize>,
+    quitting: bool,
     error: String,
     actual: Option<SocketAddr>,
     snapshot: Snapshot,
@@ -63,6 +74,14 @@ enum Msg {
     Stop,
     Toggle,
     Settings,
+    Information,
+    Fonts,
+    Trust,
+    Ban,
+    Unban(IpAddr),
+    Quit,
+    Step(bool),
+    Activate,
     Cancel,
     Apply,
     Bind(String),
@@ -85,7 +104,10 @@ pub fn run(dir: PathBuf, bind: SocketAddr) -> Result<()> {
             bind: bind.to_string(),
             draft_bind: String::new(),
             forget_confirm: false,
-            settings: false,
+            page: Page::Home,
+            blocked: Vec::new(),
+            focus: None,
+            quitting: false,
             error: String::new(),
             actual: None,
             snapshot: Monitor::default().snapshot(),
@@ -95,27 +117,48 @@ pub fn run(dir: PathBuf, bind: SocketAddr) -> Result<()> {
         (app, Task::done(Msg::Toggle))
     };
     let result = iced::application(boot, App::update, App::view)
-        .title("Airload Receiver")
+        .title("AirLoad Receiver")
+        .font(include_bytes!("../assets/fonts/NunitoSans540-Regular.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/NunitoSans540-Bold.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/IBMPlexMono-Bold.ttf").as_slice())
+        .default_font(FACE)
         .theme(|_: &App| Theme::Dark)
         .style(|_, _| iced::theme::Style {
             background_color: BG,
             text_color: INK,
         })
         .window(window::Settings {
-            size: Size::new(964., 660.),
-            min_size: Some(Size::new(740., 580.)),
+            size: Size::new(1280., 800.),
+            min_size: Some(Size::new(680., 420.)),
             ..Default::default()
         })
         .centered()
+        .exit_on_close_request(false)
         .subscription(|_| {
-            Subscription::batch([iced::event::listen_with(|event, _, _| match event {
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                    repeat: false,
-                    ..
-                }) => Some(Msg::Escape),
-                _ => None,
-            })])
+            Subscription::batch([
+                window::close_requests().map(|_| Msg::Quit),
+                iced::event::listen_with(|event, status, _| {
+                    use keyboard::key::Named;
+                    let iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(key),
+                        repeat: false,
+                        modifiers,
+                        ..
+                    }) = event
+                    else {
+                        return None;
+                    };
+                    match key {
+                        Named::Escape => Some(Msg::Escape),
+                        _ if status == iced::event::Status::Captured => None,
+                        Named::ArrowLeft => Some(Msg::Step(false)),
+                        Named::ArrowRight => Some(Msg::Step(true)),
+                        Named::Tab => Some(Msg::Step(!modifiers.shift())),
+                        Named::Enter | Named::Space => Some(Msg::Activate),
+                        _ => None,
+                    }
+                }),
+            ])
         })
         .run();
     if let Some(w) = owner.lock().unwrap().take() {
@@ -185,7 +228,14 @@ impl App {
         match msg {
             Msg::Refresh => {
                 if let Some(w) = self.worker.lock().unwrap().as_ref() {
-                    self.snapshot = w.monitor.snapshot();
+                    let next = w.monitor.snapshot();
+                    if next.pin != self.snapshot.pin || next.active != self.snapshot.active {
+                        self.focus = None;
+                        if next.pin.is_some() {
+                            self.page = Page::Home;
+                        }
+                    }
+                    self.snapshot = next;
                 }
             }
             Msg::Finished(error) => {
@@ -207,13 +257,57 @@ impl App {
                 }
                 self.actual = None;
                 self.stopping = false;
+                if self.quitting {
+                    return iced::exit();
+                }
             }
             Msg::ClearCopy(at) => {
                 if self.copied == Some(at) {
                     self.copied = None;
                 }
             }
-            Msg::Escape if self.settings => self.settings = false,
+            Msg::Escape if self.page != Page::Home => self.page = Page::Home,
+            Msg::Fonts => self.page = Page::Fonts,
+            Msg::Information => {
+                self.page = Page::Information;
+                self.focus = None;
+            }
+            Msg::Quit => {
+                if self.actual.is_none() {
+                    return iced::exit();
+                }
+                self.quitting = true;
+                return self.update(Msg::Toggle);
+            }
+            Msg::Step(forward) if self.page == Page::Home => {
+                let n = self.controls().len();
+                self.focus = Some(match self.focus {
+                    None if forward => 0,
+                    None => n - 1,
+                    Some(i) if forward => (i + 1) % n,
+                    Some(i) => (i + n - 1) % n,
+                });
+            }
+            Msg::Activate if self.page == Page::Home => {
+                if let Some(i) = self.focus
+                    && let Some((_, _, action)) = self.controls().get(i)
+                {
+                    let action = action.clone();
+                    self.focus = None;
+                    return self.update(action);
+                }
+            }
+            Msg::Step(_) | Msg::Activate => {}
+            Msg::Trust | Msg::Ban => {
+                if let Some(w) = self.worker.lock().unwrap().as_ref() {
+                    w.monitor.decide(&self.snapshot, matches!(msg, Msg::Trust));
+                }
+                self.focus = None;
+            }
+            Msg::Unban(ip) => match pairing::unban(&self.dir, ip) {
+                Ok(()) => self.blocked.retain(|a| *a != ip),
+                Err(e) => self.error = format!("{e:#}"),
+            },
             Msg::Escape | Msg::Stop => {
                 if let Some(w) = self.worker.lock().unwrap().as_ref()
                     && w.monitor.snapshot().active
@@ -231,9 +325,14 @@ impl App {
             Msg::Settings => {
                 self.draft_bind = self.bind.clone();
                 self.forget_confirm = false;
-                self.settings = true;
+                self.focus = None;
+                self.page = Page::Settings;
+                match pairing::banned(&self.dir) {
+                    Ok(list) => self.blocked = list,
+                    Err(e) => self.error = format!("{e:#}"),
+                }
             }
-            Msg::Cancel => self.settings = false,
+            Msg::Cancel => self.page = Page::Home,
             Msg::Bind(v) => self.draft_bind = v,
             Msg::Forget => self.forget_confirm = true,
             Msg::ForgetConfirm if self.actual.is_none() => {
@@ -250,7 +349,9 @@ impl App {
             Msg::Apply if self.actual.is_none() => {
                 self.bind = self.draft_bind.trim().to_owned();
                 let task = self.start();
-                self.settings = self.actual.is_none();
+                if self.actual.is_some() {
+                    self.page = Page::Home;
+                }
                 return task;
             }
             Msg::Apply => {}
@@ -272,272 +373,325 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Msg> {
-        static LOGO: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
-            svg::Handle::from_memory(include_bytes!("../assets/mark.svg").as_slice())
-        });
-        let logo = svg(LOGO.clone()).width(39).height(39);
-        let mut header = row![
-            logo,
-            text("Airload").size(26).font(BOLD),
-            text("Receiver").color(MUTED).size(18),
-            space::horizontal()
+        responsive(move |size| self.layout(size)).into()
+    }
+
+    fn controls(&self) -> Vec<(&'static str, Option<&'static [u8]>, Msg)> {
+        if self.snapshot.pin.is_some() && self.actual.is_some() {
+            return vec![
+                ("Ban sender", None, Msg::Ban),
+                (
+                    if self.snapshot.approved {
+                        "Trusted"
+                    } else {
+                        "Trust"
+                    },
+                    None,
+                    Msg::Trust,
+                ),
+            ];
+        }
+        let mut actions: Vec<(&str, Option<&[u8]>, Msg)> = vec![
+            (
+                "Settings",
+                Some(include_bytes!("../assets/settings.svg")),
+                Msg::Settings,
+            ),
+            (
+                "Information",
+                Some(include_bytes!("../assets/info.svg")),
+                Msg::Information,
+            ),
+            (
+                "Quit",
+                Some(include_bytes!("../assets/quit.svg")),
+                Msg::Quit,
+            ),
+        ];
+        if self.snapshot.active {
+            actions[0] = ("Stop app", None, Msg::Stop);
+        } else if self.actual.is_none() {
+            actions[1] = ("Start receiver", None, Msg::Toggle);
+        }
+        actions
+    }
+
+    fn layout(&self, size: Size) -> Element<'_, Msg> {
+        let scale = (size.width / 1280.).min(size.height / 720.);
+        let pairing = self.snapshot.pin.is_some() && self.actual.is_some();
+        let subtitle = match self.page {
+            Page::Home if pairing => "Receiver Pairing",
+            Page::Home => "Receiver",
+            Page::Settings => "Receiver Settings",
+            Page::Information => "Receiver Information",
+            Page::Fonts => "Font licenses",
+        };
+        let header = row![
+            text("AirLoad").size(40. * scale).font(BOLD),
+            text(subtitle).size(40. * scale)
         ]
-        .spacing(12)
+        .spacing(12. * scale)
         .align_y(Alignment::Center);
-        if !self.settings {
-            header = header.push(action("Settings", Msg::Settings, false)).push(
-                if self.snapshot.active && !self.stopping {
-                    action("Stop app", Msg::Stop, true)
-                } else if self.actual.is_some() {
-                    action(
-                        if self.stopping {
-                            "Stopping…"
-                        } else {
-                            "Pause receiver"
-                        },
-                        Msg::Toggle,
-                        false,
-                    )
+        if self.page != Page::Home {
+            let content = if self.page == Page::Settings {
+                self.preferences()
+            } else if self.page == Page::Fonts {
+                column![
+                    text(include_str!("../assets/fonts/NunitoSans-OFL.txt")),
+                    text(include_str!("../assets/fonts/IBMPlexMono-OFL.txt"))
+                ]
+                .spacing(22)
+                .into()
+            } else {
+                self.information()
+            };
+            return column![
+                header,
+                scrollable(container(content).max_width(760).center_x(Fill)).height(Fill),
+                container(small_button(
+                    "Back",
+                    if self.page == Page::Fonts {
+                        Msg::Information
+                    } else {
+                        Msg::Cancel
+                    }
+                ))
+                .center_x(Fill)
+            ]
+            .spacing(24. * scale)
+            .padding(40. * scale)
+            .into();
+        }
+
+        let s = &self.snapshot;
+        let main: Element<'_, Msg> = if let Some(pin) = s.pin.as_deref().filter(|_| pairing) {
+            let grouped = format!("{}-{}", &pin[..4], &pin[4..]);
+            let sender = s
+                .sender
+                .map(|ip| format!("Sender IP: {ip}"))
+                .unwrap_or_default();
+            column![
+                text(grouped).font(PIN).size(128. * scale),
+                space().height(6. * scale),
+                text(if s.approved {
+                    "Waiting for the sender’s PIN"
                 } else {
-                    action("Start receiver", Msg::Toggle, true)
-                },
+                    "Enter this PIN on the sender"
+                })
+                .size(40. * scale),
+                space().height(10. * scale),
+                text(sender).size(32. * scale)
+            ]
+            .align_x(Alignment::Center)
+            .into()
+        } else if s.active {
+            let title = match s.phase.as_str() {
+                "Receiving" => "Receiving",
+                "Running" => "Running",
+                "Stopping" => "Stopping",
+                _ => "Connected",
+            };
+            let mut body = column![
+                text(title).size(40. * scale),
+                text(short(&s.entry, 36)).size(36. * scale).font(BOLD)
+            ]
+            .spacing(16. * scale)
+            .align_x(Alignment::Center);
+            if s.phase == "Receiving" {
+                let fraction = s.received as f32 / s.total.max(1) as f32;
+                body = body
+                    .push(
+                        progress_bar(0.0..=1.0, fraction)
+                            .length(540. * scale)
+                            .girth(9. * scale)
+                            .style(|_| progress_bar::Style {
+                                background: color!(0x393939).into(),
+                                bar: INK.into(),
+                                border: Border::default().rounded(5),
+                            }),
+                    )
+                    .push(text(format!("{:.0}%", fraction * 100.)).size(26. * scale));
+            }
+            body.push(
+                text(format!("Sender: {}", s.peer))
+                    .color(MUTED)
+                    .size(23. * scale),
+            )
+            .into()
+        } else if self.actual.is_none() || self.stopping {
+            let title = if self.stopping {
+                "Stopping receiver"
+            } else if self.error.is_empty() {
+                "Receiver paused"
+            } else {
+                "Receiver offline"
+            };
+            column![
+                text(title).size(44. * scale),
+                text(&self.error)
+                    .width(900. * scale)
+                    .align_x(Alignment::Center)
+                    .color(MUTED)
+                    .size(24. * scale)
+            ]
+            .spacing(18. * scale)
+            .align_x(Alignment::Center)
+            .into()
+        } else {
+            static RECEIVE: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
+                svg::Handle::from_memory(include_bytes!("../assets/receive.svg").as_slice())
+            });
+            column![
+                svg(RECEIVE.clone())
+                    .width(192. * scale)
+                    .height(240. * scale),
+                text("Ready to receive").size(40. * scale)
+            ]
+            .align_x(Alignment::Center)
+            .spacing(28. * scale)
+            .into()
+        };
+
+        let mut nav = row![].spacing(16. * scale);
+        for (idx, (label, icon, msg)) in self.controls().into_iter().enumerate() {
+            let mut content = row![].spacing(10. * scale).align_y(Alignment::Center);
+            if let Some(bytes) = icon {
+                content = content.push(
+                    svg(svg::Handle::from_memory(bytes))
+                        .width(32. * scale)
+                        .height(32. * scale),
+                );
+            }
+            content = content.push(text(label).size(32. * scale));
+            let focus = self.focus == Some(idx);
+            let enabled = !(self.stopping || matches!(msg, Msg::Trust) && s.approved);
+            nav = nav.push(
+                button(container(content).center_x(Fill).center_y(Fill))
+                    .width(322. * scale)
+                    .height(64. * scale)
+                    .padding(0)
+                    .on_press_maybe(enabled.then_some(msg))
+                    .style(move |_, state| button_style(state, focus, scale)),
             );
         }
-        let body = if self.settings {
-            self.preferences()
-        } else {
-            self.dashboard()
-        };
-        container(
-            container(column![header, body].spacing(24))
-                .max_width(1040)
-                .width(Fill)
-                .height(Fill),
-        )
-        .padding([26, 32])
-        .center_x(Fill)
+        let top = container(header).padding([29. * scale, 40. * scale]);
+        let bottom = (size.height - 720. * scale) * 0.5 + 94. * scale;
+        let center_offset = if pairing { 0. } else { 45. * scale };
+        stack![
+            container(main)
+                .padding(iced::Padding::default().bottom(2. * center_offset))
+                .center(Fill),
+            top,
+            container(nav)
+                .padding(iced::Padding::default().bottom(bottom))
+                .center_x(Fill)
+                .align_bottom(Fill)
+        ]
+        .width(Fill)
         .height(Fill)
         .into()
     }
 
     fn preferences(&self) -> Element<'_, Msg> {
-        let mut fields=column![text("Receiver settings").font(BOLD).size(27),
-            text("Listen address").size(16),text_input("127.0.0.1:4587",&self.draft_bind).on_input(Msg::Bind).padding(12),
-            text("Use loopback for testing on this computer. A LAN address allows remote connections.").size(14).color(MUTED),
-            text("A client pairs on first use with a short PIN. The paired client can deploy and execute apps as your user.").size(14).color(MUTED),
-        ].spacing(16);
-        let control = if self.actual.is_some() {
-            fields = fields.push(
-                text(
-                    "Pause the receiver before applying changes. This ends any active deployment.",
-                )
-                .color(MUTED)
-                .size(14),
-            );
-            action("Pause receiver", Msg::Toggle, false)
-        } else {
-            if self.snapshot.trust == "Paired" {
-                fields = fields.push(action("Forget paired client", Msg::Forget, false));
-            } else {
-                fields = fields
-                    .push(text("No paired client. Start the receiver for a new PIN.").color(MUTED));
-            }
-            if self.forget_confirm {
-                fields = fields.push(
-                    text("Forget this paired client? It will need to pair again.").color(RED),
+        let mut fields=column![
+            text("Listen address").font(BOLD).size(22),
+            text_input("127.0.0.1:4587",&self.draft_bind).on_input(Msg::Bind).padding(13).size(19),
+            text("Use 127.0.0.1 for local testing or this device’s LAN address to receive builds from another computer.").color(MUTED)
+        ].spacing(14);
+        if self.actual.is_some() {
+            fields = fields
+                .push(small_button("Pause receiver", Msg::Toggle))
+                .push(
+                    text("Pause before applying changes. This ends the current session.")
+                        .color(MUTED),
                 );
-                fields = fields.push(action("Confirm forget", Msg::ForgetConfirm, true));
+        } else {
+            fields = fields.push(small_button("Apply and start", Msg::Apply));
+        }
+        fields = fields
+            .push(space().height(6))
+            .push(text("Sender access").font(BOLD).size(22));
+        if self.snapshot.trust == "Paired" {
+            if self.actual.is_some() {
+                fields = fields
+                    .push(text("Pause the receiver to forget the paired sender.").color(MUTED));
+            } else if self.forget_confirm {
+                fields = fields
+                    .push(text("The sender will need to pair again."))
+                    .push(small_button("Confirm forget", Msg::ForgetConfirm));
+            } else {
+                fields = fields.push(small_button("Forget paired sender", Msg::Forget));
             }
-            action("Apply and start", Msg::Apply, true)
-        };
+        } else {
+            fields = fields
+                .push(text("Trust only a sender you allow to run apps as your user.").color(MUTED));
+        }
+        for &ip in &self.blocked {
+            fields = fields.push(
+                row![
+                    text(format!("Banned IP: {ip}")).size(18),
+                    space::horizontal(),
+                    small_button("Unban", Msg::Unban(ip))
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
         if !self.error.is_empty() {
             fields = fields.push(text(&self.error).color(RED));
         }
-        fields = fields.push(row![
-            action("Back", Msg::Cancel, false),
-            space::horizontal(),
-            control
-        ]);
-        scrollable(container(fields).padding(26).width(Fill).style(panel)).into()
+        fields.width(Fill).into()
     }
-    fn dashboard(&self) -> Element<'_, Msg> {
-        let s = &self.snapshot;
-        let online = self.actual.is_some();
-        let name;
-        let (label, title, detail, accent) = if !self.error.is_empty() {
-            (
-                "OFFLINE",
-                if self.error.to_ascii_lowercase().starts_with("pairing")
-                    || self.error.starts_with("PIN expired")
-                {
-                    "Pairing ended"
-                } else {
-                    "Couldn’t start receiver"
-                },
-                self.error.clone(),
-                RED,
-            )
-        } else if !online {
-            (
-                "OFFLINE",
-                "Receiver paused",
-                "Start the receiver to accept new builds.".into(),
-                MUTED,
-            )
-        } else if self.stopping || s.phase == "Stopping" {
-            (
-                "STOPPING",
-                "Ending session",
-                "Closing connections and cleaning up…".into(),
-                ACCENT,
-            )
-        } else if s.active {
-            name = if s.entry.is_empty() {
-                "Connecting…".into()
-            } else {
-                short(&s.entry, 23)
-            };
-            let phase = match s.phase.as_str() {
-                "Receiving" => "RECEIVING",
-                "Running" => "RUNNING",
-                _ => "CONNECTED",
-            };
-            (phase, name.as_str(), format!("From {}", s.peer), GREEN)
-        } else if s.pin.is_some() {
-            (
-                "PAIRING",
-                "Pair a client",
-                "Enter this PIN on the client within 2 minutes.".into(),
-                ACCENT,
-            )
-        } else if s.phase == "Ready" {
-            (
-                "ONLINE",
-                "Ready to receive",
-                "Your paired client can deploy and run apps.".into(),
-                GREEN,
-            )
-        } else {
-            (
-                "PAIRING",
-                "Starting receiver",
-                "Preparing the pairing session…".into(),
-                ACCENT,
-            )
-        };
-        let dot = container(space().width(9).height(9)).style(move |_| container::Style {
-            background: Some(accent.into()),
-            border: Border::default().rounded(5),
-            ..Default::default()
-        });
-        let mut status = column![
-            row![dot, text(label).size(13).font(BOLD).color(accent)]
-                .spacing(9)
-                .align_y(Alignment::Center),
-            text(title.to_owned()).font(BOLD).size(36),
-            text(short(&detail, 56)).color(color!(0xc5c6de)).size(16)
-        ]
-        .spacing(11);
-        if let Some(pin) = &s.pin {
-            status = status.push(text(pin).font(Font::MONOSPACE).size(48).color(ACCENT));
-        }
-        if s.phase == "Receiving" && online {
-            let fraction = s.received as f32 / s.total.max(1) as f32;
-            status = status.push(
-                row![
-                    progress_bar(0.0..=1.0, fraction).length(230).girth(7),
-                    text(format!("{:.0}%", fraction * 100.)).size(14)
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            );
-        }
-        static BACKDROP: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
-            svg::Handle::from_memory(include_bytes!("../assets/flight.svg").as_slice())
-        });
-        let backdrop = svg(BACKDROP.clone())
-            .width(Fill)
-            .height(214)
-            .content_fit(ContentFit::Fill);
-        let hero = stack![backdrop, container(status).padding([12, 34]).center_y(214)];
-        let addr = self
+
+    fn information(&self) -> Element<'_, Msg> {
+        let address = self
             .actual
             .map(|a| a.to_string())
             .unwrap_or_else(|| self.bind.clone());
-        let mut address = row![text(addr).font(Font::MONOSPACE).size(16)]
-            .spacing(12)
-            .align_y(Alignment::Center);
-        if online {
-            address = address.push(action(
+        let mut line =
+            row![text(address).size(24).font(BOLD), space::horizontal()].align_y(Alignment::Center);
+        if self.actual.is_some() {
+            line = line.push(small_button(
                 if self.copied.is_some() {
                     "Copied"
                 } else {
-                    "Copy"
+                    "Copy address"
                 },
                 Msg::Copy,
-                false,
             ));
         }
-        let platform = match std::env::consts::OS {
-            "macos" => "macOS",
-            "linux" => "Linux",
-            "windows" => "Windows",
-            v => v,
-        };
-        let info = row![
-            column![caption("Listen address"), address]
-                .spacing(6)
-                .width(iced::Length::FillPortion(5)),
-            column![
-                caption("Platform"),
-                text(format!("{platform}  /  {}", std::env::consts::ARCH)).size(16)
-            ]
-            .spacing(14)
-            .width(iced::Length::FillPortion(3)),
-            column![caption("Pairing"), text(&s.trust).size(16)]
-                .spacing(14)
-                .width(iced::Length::FillPortion(3))
+        let mut content = column![
+            text("Listen address").color(MUTED),
+            line,
+            text(format!(
+                "{}  /  {}     •     AirLoad {}     •     {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                env!("CARGO_PKG_VERSION"),
+                self.snapshot.trust
+            ))
+            .color(MUTED),
+            space().height(12),
+            text("Recent activity").size(22).font(BOLD)
         ]
-        .spacing(12);
-        let mut events = column![].spacing(12);
-        for line in &s.history {
-            events = events.push(event_row(
-                line,
-                if line.starts_with("Error") {
-                    RED
-                } else {
-                    ACCENT
-                },
-            ));
-        }
+        .spacing(14);
         if !self.error.is_empty() {
-            events = events.push(event_row(&self.error, RED));
-        } else if online {
-            events = events.push(event_row("Receiver started", GREEN));
-        } else {
-            events = events.push(event_row("Receiver paused", MUTED));
+            content = content.push(text(&self.error).color(RED));
         }
-        let activity = column![
-            row![
-                text("Activity").font(BOLD).size(20),
-                space::horizontal(),
-                text("Latest first").color(MUTED).size(13)
-            ]
-            .align_y(Alignment::Center),
-            scrollable(events.width(Fill)).height(Fill)
-        ]
-        .spacing(16);
-        column![
-            hero,
-            container(info).padding([18, 24]).width(Fill).style(panel),
-            container(activity)
-                .width(Fill)
-                .height(Fill)
-                .style(panel)
-                .padding([20, 24])
-        ]
-        .spacing(18)
-        .into()
+        for item in &self.snapshot.history {
+            content = content.push(text(item).size(17));
+        }
+        content
+            .push(
+                text(if self.actual.is_some() {
+                    "Receiver started"
+                } else {
+                    "Receiver paused"
+                })
+                .color(MUTED),
+            )
+            .push(small_button("Font licenses", Msg::Fonts))
+            .width(Fill)
+            .into()
     }
 }
 
@@ -548,51 +702,38 @@ fn short(s: &str, n: usize) -> String {
         s.to_owned()
     }
 }
-fn event_row(line: &str, accent: Color) -> Element<'_, Msg> {
-    row![
-        container(space().width(7).height(7)).style(move |_| container::Style {
-            background: Some(accent.into()),
-            border: Border::default().rounded(5),
-            ..Default::default()
-        }),
-        text(line).size(15).color(color!(0xd0d2e2))
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center)
-    .into()
-}
-fn caption(s: &str) -> Element<'_, Msg> {
-    text(s).size(14).color(MUTED).into()
-}
-fn panel(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(PANEL.into()),
-        border: Border::default().rounded(15).width(1).color(LINE),
+
+fn button_style(state: button::Status, focus: bool, scale: f32) -> button::Style {
+    let hover = state == button::Status::Hovered;
+    let bg = match state {
+        button::Status::Pressed => color!(0x292929),
+        button::Status::Disabled => color!(0x242424),
+        _ if hover || focus => color!(0x595959),
+        _ => color!(0x414141),
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: if state == button::Status::Disabled {
+            MUTED
+        } else {
+            INK
+        },
+        border: Border::default()
+            .rounded(16. * scale)
+            .width((2. * scale).max(1.))
+            .color(if hover || focus {
+                INK
+            } else {
+                color!(0x909090)
+            }),
         ..Default::default()
     }
 }
-fn action(label: &str, msg: Msg, primary: bool) -> Element<'_, Msg> {
-    button(text(label).size(15))
-        .padding([9, 15])
+
+fn small_button(label: &str, msg: Msg) -> Element<'_, Msg> {
+    button(text(label).size(18))
         .on_press(msg)
-        .style(move |_, state| {
-            let hover = matches!(state, button::Status::Hovered | button::Status::Pressed);
-            let bg = match (primary, hover) {
-                (true, true) => color!(0x897bff),
-                (true, false) => color!(0x705ced),
-                (false, true) => color!(0x36384e),
-                _ => color!(0x252736),
-            };
-            button::Style {
-                background: Some(bg.into()),
-                text_color: INK,
-                border: Border::default().rounded(9).width(1).color(if primary {
-                    color!(0x9386ff)
-                } else {
-                    color!(0x393b50)
-                }),
-                ..Default::default()
-            }
-        })
+        .padding([10, 22])
+        .style(|_, state| button_style(state, false, 0.66))
         .into()
 }

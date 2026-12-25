@@ -1,11 +1,16 @@
-use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use std::{
+    net::IpAddr,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{Notify, watch};
 
 #[derive(Clone)]
 pub struct Snapshot {
     pub active: bool,
     pub phase: String,
     pub pin: Option<String>,
+    pub sender: Option<IpAddr>,
+    pub approved: bool,
     pub trust: String,
     pub peer: String,
     pub entry: String,
@@ -17,6 +22,7 @@ pub struct Snapshot {
 struct State {
     snapshot: Snapshot,
     current: Option<quinn::Connection>,
+    action: Option<watch::Sender<Option<bool>>>,
 }
 
 #[derive(Clone)]
@@ -32,9 +38,11 @@ impl Default for Monitor {
             state: Arc::new(Mutex::new(State {
                 snapshot: Snapshot {
                     active: false,
-                    phase: "Pairing".into(),
+                    phase: "Ready".into(),
                     pin: None,
-                    trust: "Waiting for first-use pairing".into(),
+                    sender: None,
+                    approved: false,
+                    trust: "Unpaired".into(),
                     peer: String::new(),
                     entry: String::new(),
                     received: 0,
@@ -42,6 +50,7 @@ impl Default for Monitor {
                     history: Vec::new(),
                 },
                 current: None,
+                action: None,
             })),
             shutdown: Arc::new(Notify::new()),
             changed: Arc::new(Notify::new()),
@@ -50,11 +59,58 @@ impl Default for Monitor {
 }
 
 impl Monitor {
+    pub(crate) fn request(&self, ip: IpAddr, pin: String) -> watch::Receiver<Option<bool>> {
+        let (tx, rx) = watch::channel(None);
+        if let Ok(mut s) = self.state.lock() {
+            s.snapshot.sender = Some(ip);
+            s.snapshot.pin = Some(pin);
+            s.snapshot.approved = false;
+            s.snapshot.trust = "Unpaired".into();
+            s.snapshot.phase = "Pairing".into();
+            s.action = Some(tx);
+            self.changed.notify_one();
+        }
+        rx
+    }
+    pub(crate) fn clear_request(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.snapshot.sender = None;
+            s.snapshot.pin = None;
+            s.snapshot.approved = false;
+            s.snapshot.trust = "Unpaired".into();
+            s.snapshot.phase = "Ready".into();
+            s.action = None;
+            self.changed.notify_one();
+        }
+    }
+    #[cfg(feature = "gui")]
+    pub fn decide(&self, shown: &Snapshot, trust: bool) {
+        if let Ok(mut s) = self.state.lock()
+            && s.snapshot.pin == shown.pin
+            && s.snapshot.sender == shown.sender
+            && let Some(tx) = &s.action
+            && *tx.borrow() != Some(false)
+        {
+            tx.send_replace(Some(trust));
+            s.snapshot.approved = trust;
+            self.changed.notify_one();
+        }
+    }
+
+    pub(crate) fn record(&self, event: String) {
+        if let Ok(mut s) = self.state.lock() {
+            push(&mut s.snapshot, event);
+            self.changed.notify_one();
+        }
+    }
+
     pub(crate) fn pairing(&self, pin: Option<String>, status: &str) {
         if let Ok(mut s) = self.state.lock() {
             s.snapshot.pin = pin;
+            s.snapshot.sender = None;
+            s.snapshot.approved = false;
             s.snapshot.trust = status.into();
-            s.snapshot.phase = if status == "Paired" {
+            s.snapshot.phase = if status == "Paired" || status == "Unpaired" {
                 "Ready"
             } else {
                 "Pairing"
@@ -89,6 +145,8 @@ impl Monitor {
                 active: false,
                 phase: "Offline".into(),
                 pin: None,
+                sender: None,
+                approved: false,
                 trust: String::new(),
                 peer: String::new(),
                 entry: String::new(),
@@ -100,7 +158,7 @@ impl Monitor {
 
     // A single pending notification covers every change until the next frame.
     #[cfg(feature = "gui")]
-    pub async fn changed(&self) {
+    pub(crate) async fn changed(&self) {
         self.changed.notified().await;
     }
 
@@ -187,6 +245,24 @@ fn push(snapshot: &mut Snapshot, event: String) {
 #[cfg(all(test, feature = "gui"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_is_scoped_to_the_displayed_request() {
+        let monitor = Monitor::default();
+        let ip = "127.0.0.1".parse().unwrap();
+        let first = monitor.request(ip, "12345678".into());
+        let shown = monitor.snapshot();
+        monitor.decide(&shown, true);
+        assert_eq!(*first.borrow(), Some(true));
+        monitor.clear_request();
+        let second = monitor.request(ip, "87654321".into());
+        monitor.decide(&shown, true);
+        assert_eq!(*second.borrow(), None);
+        let current = monitor.snapshot();
+        monitor.decide(&current, false);
+        monitor.decide(&current, true);
+        assert_eq!(*second.borrow(), Some(false));
+    }
 
     #[tokio::test]
     async fn burst_updates_coalesce_and_idle_monitor_stays_quiet() {
